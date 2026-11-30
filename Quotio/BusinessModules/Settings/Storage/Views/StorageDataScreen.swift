@@ -73,10 +73,13 @@ struct StorageDataScreen: View {
             Label(key.localized(), systemImage: "exclamationmark.triangle")
                 .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
         } else if let key = service.messageKey {
-            let message = service.lastClearResult.map {
+            // 两条反馈路径都产生非可选文案，避免旧版 SwiftUI ViewBuilder 将 Label 的标题推断为可选值。
+            let message: String = if let result = service.lastClearResult {
                 String(format: "storage.data.clearedModules".localized(),
-                       moduleNames(Set($0.deletedCounts.keys), includesLegacyUsage: ($0.deletedCounts[.clientUsage] ?? 0) > 0))
-            } ?? key.localized()
+                       moduleNames(Set(result.deletedCounts.keys), includesLegacyUsage: (result.deletedCounts[.clientUsage] ?? 0) > 0))
+            } else {
+                key.localized()
+            }
             Label(message, systemImage: "checkmark.circle")
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
