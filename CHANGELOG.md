@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.4] - 2026-11-30
+
+### build 115
+
+- 改善自定义服务商与 CPA 的同步，让 Claude Code 配置页读取 CPA 已生效的模型，并识别模型的上下文容量。
+- 路由中心显示账号管理中的服务商名称及对应的执行账号，按本机时区显示执行时间和统计今日执行。
+- 改善 CPA 用量的清理和历史账本兼容，并让调用分析在清理后立即显示零。详见 [1.1.4 发行说明](docs/releases/1.1.4.md)。
+
 ## [1.1.3] - 2026-11-20
 
 ### build 114

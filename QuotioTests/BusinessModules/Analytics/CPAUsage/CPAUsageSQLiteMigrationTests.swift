@@ -55,6 +55,78 @@ final class CPAUsageSQLiteMigrationTests: XCTestCase {
         }
     }
 
+    func testKeyFragmentsAreAbsentFromNewAndMigratedRowsWithoutLosingIdentityOrTotals() async throws {
+        let root = try directory(), active = root.appendingPathComponent("analytics.sqlite")
+        let oldDB = root.appendingPathComponent("usage-events.sqlite"), oldJSON = root.appendingPathComponent("ledger.json")
+        let key = "synthetic-client-key-ZzQq"
+        let label = "****ZzQq"
+        func decode(_ id: String) throws -> UsageRecord {
+            let timestamp = ISO8601DateFormatter().string(from: day.addingTimeInterval(3600))
+            let json = Data("""
+                {"timestamp":"\(timestamp)","provider":"p","model":"m","request_id":"\(id)","api_key":"\(key)",
+                 "user_agent":"codex-cli/1","tokens":{"input_tokens":100,"output_tokens":20,"total_tokens":120}}
+                """.utf8)
+            return try JSONDecoder().decode(UsageRecord.self, from: json)
+        }
+        let current = try decode("current"), imported = try decode("imported"), pending = try decode("pending"), fresh = try decode("fresh")
+        let keyID = try XCTUnwrap(current.context?.apiKeyID)
+        let safeTitle = CPAUsageContext.keyDisplayIdentifier(keyID)
+        XCTAssertNil(fresh.context?.apiKeyLabel)
+        let legacyEvent = CPAUsageEvent(record: pending, ledgerDay: calendar.startOfDay(for: pending.timestamp))
+        try saveLedger([pending], pending: [legacyEvent], url: oldJSON)
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: oldJSON)) as? [String: Any])
+        var rows = try XCTUnwrap(json["pendingEvents"] as? [[String: Any]])
+        var context = try XCTUnwrap(rows[0]["context"] as? [String: Any])
+        context["apiKeyLabel"] = label; context["futureField"] = "kept"
+        rows[0]["context"] = context; json["pendingEvents"] = rows
+        let originalJSON = try JSONSerialization.data(withJSONObject: json)
+        try originalJSON.write(to: oldJSON)
+        try saveLegacyDatabase(events: [CPAUsageEvent(record: imported)], url: oldDB)
+        func seed(_ database: AnalyticsDatabase, table: String) throws {
+            try database.execute("""
+                UPDATE \(table) SET key_label=?, payload=CAST(json_set(CAST(payload AS TEXT),
+                    '$.context.apiKeyLabel', ?, '$.context.futureField', 'kept') AS BLOB)
+                """, [.text(label), .text(label)])
+        }
+        do { try seed(AnalyticsDatabase(url: oldDB), table: "events") }
+        let originalDB = try Data(contentsOf: oldDB)
+        do {
+            let store = CPAUsageEventStore(url: active)
+            try store.ingest([CPAUsageEvent(record: current)], collectedAt: day, calendar: calendar)
+            let database = AnalyticsDatabase(url: active)
+            try seed(database, table: "cpa_events")
+            try database.execute("DELETE FROM analytics_migrations WHERE id='cpa-remove-key-fragments-v1'")
+        }
+        let ledger = UsageLedger(databaseURL: active, legacyLedgerURL: oldJSON, legacyEventURL: oldDB, calendar: calendar)
+        let saved = try await ledger.ingest([fresh], collectedAt: day.addingTimeInterval(7200))
+        XCTAssertEqual(saved.totals.requests, 4)
+        XCTAssertEqual(saved.totals.totalTokens, 480)
+        let options = try await ledger.filterOptions()
+        XCTAssertEqual(options.apiKeys, [.init(id: keyID, title: safeTitle)])
+        let filtered = try await ledger.queryEvents(CPAUsageQuery(apiKey: keyID))
+        XCTAssertEqual(Set(filtered.events.map(\.id)), Set([current, imported, pending, fresh].compactMap(\.deduplicationID)))
+        for event in filtered.events {
+            XCTAssertNil(event.context.apiKeyLabel)
+            XCTAssertEqual(CPARoutingPresentation.sourceName(for: event, hidden: false), "Codex · " + safeTitle)
+            XCTAssertEqual(CPARoutingPresentation.sourceName(for: event, hidden: true), "Codex")
+        }
+        try await ledger.savePrice(CPAModelPrice(model: "m", input: 2, output: 5, cacheRead: nil, cacheWrite: nil))
+        let report = try await ledger.queryDashboard(CPAUsageQuery(apiKey: keyID), dimension: .apiKey, metric: .cost, limit: 8)
+        let category = try XCTUnwrap(report.categories.first)
+        XCTAssertEqual(category.key, keyID); XCTAssertEqual(category.title, safeTitle)
+        XCTAssertEqual(category.requests, 4); XCTAssertEqual(category.tokens, 480)
+        XCTAssertEqual(try XCTUnwrap(category.cost.amount), 0.0012, accuracy: 0.00000001)
+        XCTAssertEqual(report.estimatedCost, category.cost)
+        let reopened = try await UsageLedger(databaseURL: active, legacyLedgerURL: oldJSON, legacyEventURL: oldDB, calendar: calendar).load()
+        XCTAssertEqual(reopened.totals, saved.totals)
+        let database = AnalyticsDatabase(url: active)
+        XCTAssertEqual(try database.scalarInt("SELECT COUNT(*) FROM cpa_events WHERE key_label IS NOT NULL OR json_type(CAST(payload AS TEXT),'$.context.apiKeyLabel') IS NOT NULL OR instr(CAST(payload AS TEXT), 'ZzQq') > 0"), 0)
+        XCTAssertEqual(try database.scalarInt("SELECT COUNT(*) FROM cpa_events WHERE json_extract(CAST(payload AS TEXT),'$.context.futureField')='kept'"), 3)
+        XCTAssertTrue(try database.hasMigration("cpa-remove-key-fragments-v1"))
+        XCTAssertEqual(try Data(contentsOf: oldJSON), originalJSON)
+        XCTAssertEqual(try Data(contentsOf: oldDB), originalDB)
+    }
+
     func testEmptyHeartbeatsDoNotContinuouslyWriteSharedWAL() throws {
         let url = try directory().appendingPathComponent("analytics.sqlite")
         let store = CPAUsageEventStore(url: url), observer = AnalyticsDatabase(url: url)
@@ -168,6 +240,44 @@ final class CPAUsageSQLiteMigrationTests: XCTestCase {
         let repeated = try await ledger.ingest([record("stable")], collectedAt: day)
         XCTAssertEqual(repeated.totals.requests, 3)
         XCTAssertEqual(try database.scalarInt("SELECT COUNT(*) FROM cpa_events"), 3)
+    }
+
+    func testEmptyTimestampOnlyResetTableUpgradesWhenCollectionResumes() async throws {
+        let url = try directory().appendingPathComponent("analytics.sqlite")
+        let previous = UsageLedger(databaseURL: url, calendar: calendar)
+        _ = try await previous.ingest([record("historical")], collectedAt: day)
+        try await previous.savePrice(CPAModelPrice(model: "m", input: 2, output: 5, cacheRead: nil, cacheWrite: nil))
+        let database = AnalyticsDatabase(url: url)
+        // 用户账本中旧表存在但尚未写入清除起点，恢复采集不能丢历史或生成虚假的边界。
+        try database.execute("DROP TABLE cpa_usage_reset")
+        try database.execute("CREATE TABLE cpa_usage_reset(id INTEGER PRIMARY KEY CHECK(id=1), cleared_at REAL NOT NULL)")
+
+        let reopened = UsageLedger(databaseURL: url, calendar: calendar)
+        let collected = try await reopened.ingest([record("first-new-batch")], collectedAt: day.addingTimeInterval(10))
+        XCTAssertEqual(collected.totals.requests, 2)
+        XCTAssertEqual(try database.scalarInt("SELECT COUNT(*) FROM cpa_events"), 2)
+        XCTAssertEqual(try database.scalarInt("SELECT COUNT(*) FROM cpa_model_prices"), 1)
+        XCTAssertEqual(try database.scalarInt("SELECT COUNT(*) FROM cpa_usage_reset"), 0)
+        XCTAssertNil(try database.scalarInt("SELECT cleared_seconds FROM cpa_usage_reset"))
+    }
+
+    func testTimestampOnlyResetTableRetainsCutoffWhenUpgraded() async throws {
+        let url = try directory().appendingPathComponent("analytics.sqlite")
+        let database = AnalyticsDatabase(url: url)
+        let reset = day.addingTimeInterval(0.25)
+        try database.execute("CREATE TABLE cpa_usage_reset(id INTEGER PRIMARY KEY CHECK(id=1), cleared_at REAL NOT NULL)")
+        try database.execute("INSERT INTO cpa_usage_reset VALUES(1,?)", [.real(reset.timeIntervalSince1970)])
+
+        // 旧边界有值时迁移秒和小数，重开后等于边界和更早的执行仍被拒绝。
+        let reopened = UsageLedger(databaseURL: url, calendar: calendar)
+        let collected = try await reopened.ingest([
+            record("before", timestamp: day),
+            record("equal", timestamp: reset),
+            record("after", timestamp: reset.addingTimeInterval(0.001))
+        ], collectedAt: day.addingTimeInterval(2))
+        XCTAssertEqual(collected.totals.requests, 1)
+        XCTAssertEqual(try database.scalarInt("SELECT cleared_seconds FROM cpa_usage_reset"), Int64(day.timeIntervalSince1970))
+        XCTAssertEqual(try database.scalarInt("SELECT cleared_nanoseconds FROM cpa_usage_reset"), 250_000_000)
     }
 
     func testLegacyMissingDayIsDeductedOnlyOnceAcrossOverlappingTimeZones() async throws {

@@ -10,7 +10,7 @@ import AppKit
 private struct DynamicAgentNode: Identifiable, Equatable {
     let id: String
     let name: String
-    let modelName: String
+    let subtitle: String
     let icon: String
     let tint: Color
     let isActive: Bool
@@ -19,7 +19,7 @@ private struct DynamicAgentNode: Identifiable, Equatable {
 private struct DynamicTargetNode: Identifiable, Equatable {
     let id: String
     let providerName: String
-    let accountName: String
+    let subtitle: String
     let statusText: String
     let status: TargetStatus
     let isActive: Bool
@@ -63,10 +63,6 @@ struct RoutingStageView: View {
     private var proxyManager: CLIProxyManager { viewModel.proxyManager }
     private var isRunning: Bool { proxyManager.proxyStatus.running }
     private var store: UsageStatisticsStore { viewModel.usageMonitor }
-
-    private var availableAccountsCount: Int {
-        viewModel.authFiles.filter { !$0.disabled && !$0.unavailable }.count
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -147,17 +143,19 @@ struct RoutingStageView: View {
             let h = proxy.size.height
 
             let hubWidth: CGFloat = 138
-            // 节点卡片收窄：最大 148pt，确保不被宽屏拉伸得太空，同时窄屏自适应
-            let colWidth: CGFloat = min(148, max(115, (w - hubWidth - 48) / 2))
+            // 调用端只显示客户端，把更多剩余空间留给服务商全名。窄窗口仍保留两侧原有的最小宽度。
+            let availableNodeWidth = w - hubWidth - 24
+            let sourceWidth = min(136, max(115, (availableNodeWidth - 36) / 2))
+            let targetWidth = min(186, max(115, availableNodeWidth - sourceWidth))
             HStack(alignment: .center, spacing: 0) {
                 agentsColumn
-                    .frame(width: colWidth)
+                    .frame(width: sourceWidth)
                 Spacer(minLength: 12)
                 routerGatewayHub
                     .frame(width: hubWidth)
                 Spacer(minLength: 12)
                 targetsColumn
-                    .frame(width: colWidth)
+                    .frame(width: targetWidth)
             }
             .frame(width: w, height: h)
             .backgroundPreferenceValue(RoutingNodeAnchorPreference.self) { anchors in
@@ -250,9 +248,10 @@ struct RoutingStageView: View {
                     .font(.system(size: 11, weight: agent.isActive ? .semibold : .medium))
                     .foregroundStyle(agent.isActive ? .primary : .secondary)
                     .lineLimit(1)
+                    .help(agent.name)
 
-                if !agent.modelName.isEmpty {
-                    Text(agent.modelName)
+                if !agent.subtitle.isEmpty {
+                    Text(agent.subtitle)
                         .font(.system(size: 9, design: .monospaced))
                         .foregroundStyle(.tertiary)
                         .lineLimit(1)
@@ -373,7 +372,8 @@ struct RoutingStageView: View {
     // MARK: - Column 2: Dynamic Targets (展示真实账号，绝不伪造)
 
     private var targetsColumn: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let targets = activeTargets
+        return VStack(alignment: .leading, spacing: 6) {
             // 列小标题
             HStack(spacing: 5) {
                 Image(systemName: "server.rack")
@@ -383,7 +383,8 @@ struct RoutingStageView: View {
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text("\(availableAccountsCount)")
+                // 数字对应当前拓扑节点，运行时 API Key 即使未出现在账号文件列表里也计入。
+                Text("\(targets.count)")
                     .font(.system(size: 9.5, weight: .bold))
                     .foregroundStyle(Color.green)
                     .padding(.horizontal, 5.5)
@@ -394,10 +395,10 @@ struct RoutingStageView: View {
 
             // 上游账号列表 (完全源于用户真实添加的 AuthFiles 或真实调用的账号)
             VStack(spacing: 5) {
-                if activeTargets.isEmpty {
+                if targets.isEmpty {
                     emptyTargetsPlaceholder
                 } else {
-                    ForEach(activeTargets) { target in
+                    ForEach(targets) { target in
                         targetItemRow(target: target)
                             .anchorPreference(key: RoutingNodeAnchorPreference.self, value: .bounds) {
                                 [.target(target.id): $0]
@@ -438,9 +439,11 @@ struct RoutingStageView: View {
                     .font(.system(size: 11, weight: target.isActive ? .semibold : .medium))
                     .foregroundStyle(target.isActive ? .primary : .secondary)
                     .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(target.providerName)
 
-                if !target.accountName.isEmpty {
-                    Text(target.accountName)
+                if !target.subtitle.isEmpty {
+                    Text(target.subtitle)
                         .font(.system(size: 9, design: .monospaced))
                         .foregroundStyle(.tertiary)
                         .lineLimit(1)
@@ -531,7 +534,7 @@ struct RoutingStageView: View {
             return viewModel.agentSetupViewModel.agentStatuses.filter { $0.configured || $0.installed }
                 .prefix(3).map { status in
                     DynamicAgentNode(id: status.agent.rawValue, name: status.agent.displayName,
-                        modelName: "routing.empty.standby".localized(), icon: status.agent.systemIcon,
+                        subtitle: "routing.empty.standby".localized(), icon: status.agent.systemIcon,
                         tint: status.agent.color, isActive: false)
                 }
         }
@@ -542,7 +545,7 @@ struct RoutingStageView: View {
             let client = event.context.client ?? ""
             return DynamicAgentNode(id: id,
                 name: CPARoutingPresentation.sourceName(for: event, hidden: settings.hideSensitiveInfo),
-                modelName: event.context.alias ?? event.model, icon: agentIcon(for: client),
+                subtitle: "", icon: agentIcon(for: client),
                 tint: agentColor(for: client), isActive: sourceIsActive(id))
         }.prefix(3).map { $0 }
     }
@@ -551,21 +554,20 @@ struct RoutingStageView: View {
         guard hasRoutedRequests else {
             return viewModel.authFiles.filter { !$0.disabled && !$0.unavailable }.prefix(3).map { auth in
                 DynamicTargetNode(id: auth.id, providerName: ProviderDisplayName.normalize(auth.provider),
-                    accountName: auth.quotaDisplayName.masked(if: settings.hideSensitiveInfo),
+                    subtitle: auth.quotaDisplayName.masked(if: settings.hideSensitiveInfo),
                     statusText: "", status: .standby, isActive: false)
             }.sorted { $0.id < $1.id }
         }
+        let providers = viewModel.configuredQuotaProviders
         var seen = Set<String>()
         return routing.stageEvents.compactMap { event -> DynamicTargetNode? in
             let id = CPARoutingPresentation.targetID(for: event)
             guard seen.insert(id).inserted else { return nil }
             let status: DynamicTargetNode.TargetStatus = event.outcome == .success ? .success
                 : (event.outcome == .canceled ? .canceled : .failure)
-            // CPA 事件只带协议家族；跨协议接入的第三方模型按模型 ID 识别真实品牌。
             return DynamicTargetNode(id: id,
-                providerName: ProviderDisplayName.eventProviderName(provider: event.provider, model: event.model),
-                accountName: CPARoutingPresentation.accountName(for: event, files: viewModel.authFiles,
-                    hidden: settings.hideSensitiveInfo),
+                providerName: CPARoutingPresentation.upstreamProviderName(for: event, providers: providers),
+                subtitle: CPARoutingPresentation.recordedModel(for: event),
                 statusText: CPARoutingPresentation.outcomeKey(event.outcome).localized(), status: status,
                 isActive: targetIsActive(id))
         }

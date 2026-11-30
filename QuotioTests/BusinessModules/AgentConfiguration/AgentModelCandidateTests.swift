@@ -33,6 +33,38 @@ final class AgentModelCandidateTests: XCTestCase {
         XCTAssertEqual(result.selectedModel, "legacy/selected")
     }
 
+    func testSavedSelectionUnavailableOnlyAfterSuccessfulCatalogRead() {
+        let saved = policy([], selected: "gone[1m]")
+        XCTAssertEqual(saved.selectionWarning(in: .unconfirmed), "agents.models.unconfirmed")
+        XCTAssertEqual(saved.selectionWarning(in: .failed), "agents.models.unconfirmed")
+        XCTAssertNil(saved.selectionWarning(in: .loading))
+        XCTAssertEqual(saved.selectionWarning(in: .empty), "agents.models.savedUnavailable")
+        XCTAssertEqual(policy([model("different")], selected: "gone[1m]").selectionWarning(in: .ready(["different"])),
+                       "agents.models.savedUnavailable")
+        XCTAssertNil(policy([model("gone")], selected: "gone[1m]").selectionWarning(in: .ready(["gone"])))
+        XCTAssertNil(saved.selectionWarning(in: .ready(["gone"])), "过滤掉的实时候选并不等于目录缺席")
+        XCTAssertTrue(saved.modelIDs.isEmpty)
+        XCTAssertEqual(saved.selectedModel, "gone[1m]")
+    }
+
+    func testEmptySuccessAndFailureKeepSavedConfiguration() async {
+        let empty = AgentSetupViewModel(fetchModels: { _, _ in [] })
+        configure(empty)
+        XCTAssertEqual(empty.modelCatalogStatus, .unconfirmed)
+        let succeeded = await empty.loadModels()
+        XCTAssertTrue(succeeded)
+        XCTAssertEqual(empty.modelCatalogStatus, .empty)
+        XCTAssertEqual(empty.currentConfiguration?.codexModel, "legacy/selected")
+        let failed = AgentSetupViewModel(fetchModels: { _, _ in throw URLError(.cannotConnectToHost) })
+        configure(failed)
+        let loaded = await failed.loadModels()
+        XCTAssertFalse(loaded)
+        XCTAssertEqual(failed.modelCatalogStatus, .failed)
+        XCTAssertEqual(failed.currentConfiguration?.codexModel, "legacy/selected")
+        failed.currentConfiguration?.proxyURL = "https://different-fixture.invalid/v1"
+        XCTAssertEqual(failed.modelCatalogStatus, .unconfirmed, "旧服务的失败不能被归给新服务")
+    }
+
     func testAliasesRequireTheirOwnPublicIDAndKeepAliasOnlyDirectories() {
         let aliases = [alias("published-alias", target: "not-exposed-target"), alias("ghost-alias"), alias("Case-Alias")]
         let result = policy([model("live-model"), model("published-alias"), model("case-alias")], aliases: aliases)

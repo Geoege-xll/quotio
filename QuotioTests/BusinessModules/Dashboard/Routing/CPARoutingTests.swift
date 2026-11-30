@@ -66,47 +66,68 @@ final class CPARoutingTests: XCTestCase {
         XCTAssertNil(old.latency)
     }
 
-    func testIndexSelectsActualSecondAccountEvenIfFirstIsDisabled() throws {
+    func testHistoricalExecutionDoesNotInferCurrentBusinessAccountOrRequestSelector() throws {
         var context = CPAUsageContext()
-        context.authIndexID = CPAUsageContext.authIdentity("b")
-        let event = CPAUsageEvent(record: record("r", context: context))
-        let files = [try file("first.json", index: "a", disabled: true), try file("second.json", index: "b")]
-        XCTAssertEqual(CPARoutingPresentation.account(for: event, files: files)?.name, "second.json")
-        XCTAssertEqual(CPARoutingPresentation.account(for: event, files: files.reversed())?.name, "second.json")
-    }
-
-    func testUnknownAuthoritativeIndexNeverFallsBackToSameEmail() throws {
-        var context = CPAUsageContext()
-        context.authIndexID = CPAUsageContext.authIdentity("removed-account")
+        context.authIndexID = CPAUsageContext.authIdentity("fixture-index")
         context.sourceID = CPAUsageContext.sourceIdentity("fixture@example.invalid")
-        let event = CPAUsageEvent(record: record("r", context: context))
-        XCTAssertNil(CPARoutingPresentation.account(for: event, files: [try file("new.json", index: "new")]))
-    }
-
-    func testSourceFallbackRequiresUniqueIdentityAndNeverProviderFirst() throws {
-        let files = [try file("a.json", index: "a"), try file("b.json", index: "b")]
-        var context = CPAUsageContext()
-        let unknown = CPAUsageEvent(record: record("unknown", context: context))
-        XCTAssertNil(CPARoutingPresentation.account(for: unknown, files: [files[0]]), "唯一账号也不能猜测")
-        context.sourceID = CPAUsageContext.sourceIdentity("fixture@example.invalid")
-        let ambiguous = CPAUsageEvent(record: record("ambiguous", context: context))
-        XCTAssertNil(CPARoutingPresentation.account(for: ambiguous, files: files))
-        XCTAssertEqual(CPARoutingPresentation.account(for: ambiguous, files: [files[1]])?.name, "b.json")
-    }
-
-    func testAccountPrivacyAndAccessKeyPrivacyUseExistingMaskingRules() throws {
-        var context = CPAUsageContext()
-        context.authIndexID = CPAUsageContext.authIdentity("b")
         context.apiKeyLabel = "****1234"
         context.client = "Claude Code"
-        let event = CPAUsageEvent(record: record("r", context: context))
-        let files = [try file("b.json", index: "b")]
-        let visible = CPARoutingPresentation.accountName(for: event, files: files, hidden: false)
-        let hidden = CPARoutingPresentation.accountName(for: event, files: files, hidden: true)
-        XCTAssertEqual(visible, "fixture@example.invalid")
-        XCTAssertEqual(hidden, visible.masked())
-        XCTAssertFalse(hidden.contains("fixture"))
+        let event = CPAUsageEvent(record: UsageRecord(timestamp: now, provider: "codex", model: "fixture-model",
+            requestID: "fixture", failed: false, tokens: .init(), context: context))
+        let provider = CustomProvider(name: "fixture-model", type: .openaiCompatibility)
+        let unknown = "routing.provider.unconfirmed".localizedStatic()
+        XCTAssertEqual(CPARoutingPresentation.upstreamProviderName(for: event, providers: [provider]), unknown)
+        XCTAssertEqual(CPARoutingPresentation.upstreamProviderName(for: event, providers: []), unknown)
+        XCTAssertEqual(CPARoutingPresentation.recordedModel(for: event), "fixture-model")
+        XCTAssertEqual(CPARoutingPresentation.executionFamily(for: event), "codex")
         XCTAssertFalse(CPARoutingPresentation.sourceName(for: event, hidden: true).contains("1234"))
+    }
+
+    func testTaggedExecutionsOfSameModelResolveDistinctConfiguredProviders() {
+        let first = CustomProvider(name: "DeepSeek 主线路", type: .openaiCompatibility)
+        let second = CustomProvider(name: "DeepSeek 备用线路", type: .deepseekCompatibility, isEnabled: false)
+        let providers = [second, first]
+        func event(_ family: String, credential: CPAUsageContext.CredentialKind? = .apiKey) -> CPAUsageEvent {
+            CPAUsageEvent(record: UsageRecord(timestamp: now, provider: family, model: "deepseek-flash",
+                failed: false, tokens: .init(), context: .init(credentialKind: credential)))
+        }
+        // 同一模型与相同的名称片段都不能代替 CPA 在执行时上报的 UUID；已停用的服务商仍可显示历史执行。
+        let primary = event("openai-compatible-same (quotio \(first.id.uuidString.lowercased()))")
+        let alternate = event("openai-compatible-same (quotio \(second.id.uuidString.lowercased()))", credential: nil)
+        XCTAssertEqual(CPARoutingPresentation.upstreamProviderName(for: primary, providers: providers), first.name)
+        XCTAssertEqual(CPARoutingPresentation.upstreamProviderName(for: alternate, providers: providers), second.name)
+        // 图标跟随实际匹配到的账号类型，同型号的通用服务商不会被误标为 DeepSeek。
+        XCTAssertNil(CPARoutingPresentation.upstreamProvider(for: primary, providers: providers)?.type.quotaProvider)
+        XCTAssertEqual(CPARoutingPresentation.upstreamProvider(for: alternate, providers: providers)?.type.quotaProvider, .deepseek)
+        XCTAssertEqual(CPARoutingPresentation.executionFamily(for: primary), "provider.family.openaiCompatibility".localizedStatic())
+        let unknown = "routing.provider.unconfirmed".localizedStatic()
+        XCTAssertEqual(CPARoutingPresentation.upstreamProviderName(for: primary, providers: [second]), unknown)
+        let incomplete = [
+            event("openai-compatible-deepseek"), event(primary.provider + "-other"),
+            event("codex (quotio \(first.id.uuidString))"), event(primary.provider, credential: .oauth)
+        ]
+        XCTAssertTrue(incomplete.allSatisfy {
+            CPARoutingPresentation.upstreamProvider(for: $0, providers: providers) == nil
+                && CPARoutingPresentation.upstreamProviderName(for: $0, providers: providers) == unknown
+        })
+    }
+
+    func testCodexExecutionDistinguishesKeyOAuthAndMissingCredentialEvidence() throws {
+        for (recordedType, expected) in [
+            ("apikey", "routing.credential.apiKey"), ("oauth", "routing.credential.oauth"),
+            ("fixture-sensitive-value", CPARoutingPresentation.upstreamNameKey)
+        ] {
+            let raw = Data("""
+            {"timestamp":"2026-10-14T01:00:00Z","provider":"codex","model":"gpt-fixture","auth_type":"\(recordedType)"}
+            """.utf8)
+            let event = CPAUsageEvent(record: try JSONDecoder().decode(UsageRecord.self, from: raw))
+            let encoded = try JSONEncoder().encode(event)
+            let reopened = try JSONDecoder().decode(CPAUsageEvent.self, from: encoded)
+            XCTAssertEqual(CPARoutingPresentation.upstreamCredentialKey(for: reopened), expected)
+            XCTAssertEqual(CPARoutingPresentation.recordedModel(for: reopened), "gpt-fixture")
+            XCTAssertEqual(CPARoutingPresentation.executionFamily(for: reopened), "codex")
+            XCTAssertFalse(String(decoding: encoded, as: UTF8.self).contains("fixture-sensitive-value"))
+        }
     }
 
     func testSameKeySuffixDoesNotMergeDifferentAccessKeys() throws {
@@ -116,9 +137,60 @@ final class CPARoutingTests: XCTestCase {
                 from: JSONSerialization.data(withJSONObject: raw)))
         }
         let first = try event("fixture-first-1234"), second = try event("fixture-second-1234")
-        XCTAssertEqual(first.context.apiKeyLabel, second.context.apiKeyLabel)
+        XCTAssertNil(first.context.apiKeyLabel)
+        XCTAssertNil(second.context.apiKeyLabel)
         XCTAssertNotEqual(CPARoutingPresentation.sourceID(for: first), CPARoutingPresentation.sourceID(for: second))
+        XCTAssertNotEqual(CPARoutingPresentation.sourceName(for: first, hidden: false),
+                          CPARoutingPresentation.sourceName(for: second, hidden: false))
         XCTAssertNil(CPAUsageContext.clientName(userAgent: "generic-sdk/private-account"))
+    }
+
+    func testSameProviderAndInboundKeyHaveDistinctUpstreamKeyIdentifiers() throws {
+        let provider = CustomProvider(name: "DeepSeek", type: .deepseekCompatibility)
+        func event(index: String) -> CPAUsageEvent {
+            let context = CPAUsageContext(apiKeyID: "same-inbound-key",
+                authIndexID: CPAUsageContext.authIdentity(index), credentialKind: .apiKey)
+            return CPAUsageEvent(record: UsageRecord(timestamp: now,
+                provider: "openai-compatible-deepseek (quotio \(provider.id.uuidString))", model: "deepseek-flash",
+                requestID: index, context: context))
+        }
+        let first = event(index: "upstream-one")
+        let second = event(index: "upstream-two")
+        let firstName = CPARoutingPresentation.upstreamAccountName(for: first, accounts: [], hidden: false)
+        let secondName = CPARoutingPresentation.upstreamAccountName(for: second, accounts: [], hidden: false)
+        XCTAssertEqual(CPARoutingPresentation.upstreamProviderName(for: first, providers: [provider]), "DeepSeek")
+        XCTAssertEqual(CPARoutingPresentation.upstreamProviderName(for: second, providers: [provider]), "DeepSeek")
+        XCTAssertNotEqual(firstName, secondName)
+        XCTAssertTrue(firstName.contains(CPAUsageContext.keyDisplayIdentifier(try XCTUnwrap(first.context.authIndexID))))
+        XCTAssertFalse(firstName.contains("same-inbound-key"))
+    }
+
+    func testUpstreamOAuthAccountUsesExactIndexAndSourceWithPrivacyFallback() {
+        let first = AuthFile(id: "a", name: "fixture-a", provider: "codex", email: "one@example.invalid",
+                             accountType: "oauth", authIndex: "indexed-a")
+        let second = AuthFile(id: "b", name: "fixture-b", provider: "codex", email: "two@example.invalid",
+                              accountType: "oauth", authIndex: "indexed-b")
+        let accounts = [second, first]
+        func event(index: String?, email: String) -> CPAUsageEvent {
+            let context = CPAUsageContext(sourceID: CPAUsageContext.sourceIdentity(email),
+                authIndexID: index.map(CPAUsageContext.authIdentity), credentialKind: .oauth)
+            return CPAUsageEvent(record: record(email, context: context))
+        }
+        let a = event(index: first.authIndex, email: "one@example.invalid")
+        let b = event(index: second.authIndex, email: "two@example.invalid")
+        XCTAssertEqual(CPARoutingPresentation.upstreamAccountName(for: a, accounts: accounts, hidden: false), first.email)
+        XCTAssertEqual(CPARoutingPresentation.upstreamAccountName(for: b, accounts: accounts, hidden: false), second.email)
+        let privateA = CPARoutingPresentation.upstreamAccountName(for: a, accounts: accounts, hidden: true)
+        let privateB = CPARoutingPresentation.upstreamAccountName(for: b, accounts: accounts, hidden: true)
+        XCTAssertNotEqual(privateA, privateB)
+        XCTAssertFalse(privateA.contains("one@example.invalid"))
+        let unknown = "routing.credential.accountUnconfirmed".localizedStatic()
+        XCTAssertEqual(CPARoutingPresentation.upstreamAccountName(for: a, accounts: [second], hidden: false), unknown)
+        XCTAssertEqual(CPARoutingPresentation.upstreamAccountName(
+            for: event(index: first.authIndex, email: "replaced@example.invalid"), accounts: accounts, hidden: false), unknown)
+        XCTAssertEqual(CPARoutingPresentation.upstreamAccountName(
+            for: event(index: nil, email: "one@example.invalid"), accounts: accounts, hidden: false), unknown)
+        XCTAssertEqual(CPARoutingPresentation.upstreamAccountName(for: a, accounts: [first, first], hidden: false), unknown)
     }
 
     func testRecentActivityExpiresAndFutureOrMissingLatencyDoesNotImplyRunning() {
@@ -169,6 +241,39 @@ final class CPARoutingTests: XCTestCase {
         let tomorrow = try await ledger.routingSnapshot(now: start.addingTimeInterval(86401), calendar: calendar)
         XCTAssertEqual(tomorrow.executions, 0)
         XCTAssertTrue(tomorrow.events.isEmpty)
+    }
+
+    func testTimeZoneChangeUpdatesExecutionTimeAndTodayTogether() async throws {
+        let formatter = ISO8601DateFormatter()
+        let now = try XCTUnwrap(formatter.date(from: "2026-11-30T16:30:00Z"))
+        let beforeShanghaiMidnight = try XCTUnwrap(formatter.date(from: "2026-11-30T15:50:00Z"))
+        let afterShanghaiMidnight = try XCTUnwrap(formatter.date(from: "2026-11-30T16:15:00Z"))
+        let ledger = try ledger()
+        let store = UsageStatisticsStore(ledger: ledger)
+        let routing = CPARoutingViewModel()
+        _ = try await ledger.ingest([record("before", time: beforeShanghaiMidnight),
+                                     record("after", time: afterShanghaiMidnight)], collectedAt: now)
+
+        var displayCalendar = Calendar(identifier: .gregorian)
+        displayCalendar.timeZone = .gmt
+        await routing.reload(store: store, now: now, calendar: displayCalendar)
+        let initial = try XCTUnwrap(routing.snapshot.events.first)
+        XCTAssertEqual(routing.snapshot.executions, 2)
+        XCTAssertEqual(routing.snapshot.start, displayCalendar.startOfDay(for: now))
+        XCTAssertEqual(CPARoutingPresentation.executionTime(initial.timestamp, timeZone: routing.timeZone), "16:15:00")
+        XCTAssertEqual(CPARoutingPresentation.executionTimeDetail(initial.timestamp, timeZone: routing.timeZone),
+                       "2026-11-30 16:15:00 (UTC+00:00)")
+
+        // 同一时刻在上海已跨午夜，今日计数与展示时间必须使用同一份时区。
+        displayCalendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Asia/Shanghai"))
+        await routing.reload(store: store, now: now, calendar: displayCalendar)
+        let latest = try XCTUnwrap(routing.snapshot.events.first)
+        XCTAssertEqual(routing.snapshot.executions, 1)
+        XCTAssertEqual(routing.snapshot.start, displayCalendar.startOfDay(for: now))
+        XCTAssertEqual(latest.id, initial.id)
+        XCTAssertEqual(CPARoutingPresentation.executionTime(latest.timestamp, timeZone: routing.timeZone), "00:15:00")
+        XCTAssertEqual(CPARoutingPresentation.executionTimeDetail(latest.timestamp, timeZone: routing.timeZone),
+                       "2026-12-01 00:15:00 (UTC+08:00)")
     }
 
     func testEmptySnapshotClearsLatestExecutionCache() async {

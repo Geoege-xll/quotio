@@ -43,8 +43,10 @@ actor UsageLedger {
     /// 每批仅从 SQL 取回变化日桶，空队列心跳不会再次读取、解码和排序全部历史。
     func ingest(_ records: [UsageRecord], collectedAt: Date) throws -> UsageLedgerSnapshot {
         var next = try load()
-        let events = records.map { CPAUsageEvent(record: $0, ledgerDay: calendar.startOfDay(for: $0.timestamp)) }
-        let changed = try eventStore.ingest(events, collectedAt: collectedAt, calendar: calendar)
+        let events = records.map {
+            (event: CPAUsageEvent(record: $0, ledgerDay: calendar.startOfDay(for: $0.timestamp)), start: $0.executionStart)
+        }
+        let changed = try eventStore.ingest(executions: events, collectedAt: collectedAt, calendar: calendar)
         if !changed.isEmpty {
             for bucket in changed { bucketsByID[bucket.id] = bucket }
             next.buckets = bucketsByID.values.sorted { $0.id < $1.id }

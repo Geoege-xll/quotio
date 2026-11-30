@@ -25,6 +25,7 @@ final class CustomProviderService {
     
     private let storageKey = "customProviders"
     private let v8SyncedFieldsKey = "customProvidersV8SyncedFields"
+    private let defaults: UserDefaults
 
     /// 只记录 Quotio 已同步的字段身份；密钥仅保存 SHA-256 摘要，不在偏好中复制明文。
     /// 旧快照缺少 keyDigests 时宁可保留未知密钥，也不能把解码失败误当成用户删除。
@@ -52,14 +53,17 @@ final class CustomProviderService {
     
     // MARK: - Initialization
     
-    private init() {
+    // 应用继续使用原偏好域；宿主测试可用独立偏好域重新加载同一份暂存归属，不接触真实账号。
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         loadProviders()
     }
     
     // MARK: - CRUD Operations
     
     /// Add a new custom provider
-    func addProvider(_ provider: CustomProvider) {
+    @discardableResult
+    func addProvider(_ provider: CustomProvider) -> Bool {
         var newProvider = provider
         newProvider = CustomProvider(
             id: provider.id,
@@ -76,15 +80,15 @@ final class CustomProviderService {
             updatedAt: Date(),
             apiProtocol: provider.apiProtocol
         )
-        providers.append(newProvider)
-        saveProviders()
+        return saveProviders(providers + [newProvider])
     }
     
     /// Update an existing custom provider
-    func updateProvider(_ provider: CustomProvider) {
+    @discardableResult
+    func updateProvider(_ provider: CustomProvider) -> Bool {
         guard let index = providers.firstIndex(where: { $0.id == provider.id }) else {
             lastError = "Provider not found"
-            return
+            return false
         }
         
         var updatedProvider = provider
@@ -103,19 +107,22 @@ final class CustomProviderService {
             updatedAt: Date(),
             apiProtocol: provider.apiProtocol
         )
-        providers[index] = updatedProvider
-        saveProviders()
+        var updated = providers
+        updated[index] = updatedProvider
+        return saveProviders(updated)
     }
     
     /// Delete a custom provider by ID
-    func deleteProvider(id: UUID) {
-        providers.removeAll { $0.id == id }
-        saveProviders()
+    @discardableResult
+    func deleteProvider(id: UUID) -> Bool {
+        guard providers.contains(where: { $0.id == id }) else { return false }
+        return saveProviders(providers.filter { $0.id != id })
     }
     
     /// Toggle provider enabled state
-    func toggleProvider(id: UUID) {
-        guard let index = providers.firstIndex(where: { $0.id == id }) else { return }
+    @discardableResult
+    func toggleProvider(id: UUID) -> Bool {
+        guard let index = providers.firstIndex(where: { $0.id == id }) else { return false }
         
         let provider = providers[index]
         let updatedProvider = CustomProvider(
@@ -133,8 +140,9 @@ final class CustomProviderService {
             updatedAt: Date(),
             apiProtocol: provider.apiProtocol
         )
-        providers[index] = updatedProvider
-        saveProviders()
+        var updated = providers
+        updated[index] = updatedProvider
+        return saveProviders(updated)
     }
 
     // MARK: - Persistence
@@ -143,7 +151,7 @@ final class CustomProviderService {
         isLoading = true
         defer { isLoading = false }
         
-        guard let data = UserDefaults.standard.data(forKey: storageKey) else {
+        guard let data = defaults.data(forKey: storageKey) else {
             providers = []
             providersLoadFailed = false
             providersStorageMissing = true
@@ -163,19 +171,27 @@ final class CustomProviderService {
         }
     }
     
-    private func saveProviders() {
+    private func saveProviders(_ candidate: [CustomProvider]) -> Bool {
         do {
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
             encoder.outputFormatting = .prettyPrinted
-            let data = try encoder.encode(providers)
-            UserDefaults.standard.set(data, forKey: storageKey)
+            let data = try encoder.encode(candidate)
+            defaults.set(data, forKey: storageKey)
+            // 本地偏好先接受完整记录，再发布列表供同步读取；不把编码或偏好拒绝当成保存成功。
+            guard defaults.data(forKey: storageKey) == data else {
+                lastError = "accounts.providerSync.localFailed".localizedStatic()
+                return false
+            }
+            providers = candidate
             // 用户在界面完成一次明确保存后，新记录已能正常解码，可解除之前的保护状态。
             providersLoadFailed = false
             providersStorageMissing = false
             lastError = nil
+            return true
         } catch {
-            lastError = "Failed to save providers: \(error.localizedDescription)"
+            lastError = "accounts.providerSync.localFailed".localizedStatic()
+            return false
         }
     }
 
@@ -189,26 +205,219 @@ final class CustomProviderService {
         legacyOwnedKeys: [String: Set<String>] = [:],
         managedProviders: [CustomProvider]? = nil
     ) throws -> Data? {
+        try makeV8ProviderPatch(source: Data(contentsOf: URL(fileURLWithPath: configPath)),
+                                legacyOwnedProviderIDs: legacyOwnedProviderIDs, legacyOwnedKeys: legacyOwnedKeys,
+                                managedProviders: managedProviders)
+    }
+
+    /// 构造与条件令牌共享同一不可变字节快照，避免夹在两次读盘之间的短暂外部写入污染补丁。
+    func makeV8ProviderPatch(
+        source: Data,
+        legacyOwnedProviderIDs: Set<UUID> = [],
+        legacyOwnedKeys: [String: Set<String>] = [:],
+        managedProviders: [CustomProvider]? = nil
+    ) throws -> Data? {
         // 本地列表解码失败不等于用户删除了服务商；禁止因此删除 CPA 中仍可用的凭据。
         guard !providersLoadFailed else {
             throw CustomProviderError.invalidProvider("本地服务商数据读取失败，已暂停 CPA 8 同步以保护现有凭据")
         }
         // 没有存储记录不能推断用户主动删除了所有服务商；保留可能仍在 CPA 中工作的旧组。
         if providersStorageMissing && providers.isEmpty { return nil }
-        let records = UserDefaults.standard.data(forKey: v8SyncedFieldsKey)
-            .flatMap { try? JSONDecoder().decode([V8SyncedFields].self, from: $0) } ?? []
-        let previous = records.reduce(into: [UUID: V8SyncedFields]()) { $0[$1.id] = $1 }
+        let previous = Self.indexedFields(readV8SyncState().records)
         return try makeV8ProviderPatch(
-            configPath: configPath, managedProviders: managedProviders ?? providers,
+            source: source, managedProviders: managedProviders ?? providers,
             previouslySynced: previous,
             legacyOwnedProviderIDs: legacyOwnedProviderIDs,
             legacyOwnedKeys: legacyOwnedKeys
         )
     }
 
-    /// 仅在 CPA 确认接收 PATCH 后更新同步快照；失败时保留旧快照供重试计算差异。
-    func markV8ProvidersSynced(_ managedProviders: [CustomProvider]? = nil) throws {
-        let records = (managedProviders ?? providers).map {
+    /// 账号页已先删除本地记录，仍用该操作捕获的 UUID 定位分组。只撤销上次确认同步的密钥，
+    /// 不以同名、前缀或模型推断归属，也不在同一次显式删除中同步其它本地草稿。
+    func makeV8ProviderRemoval(source: Data, id: UUID) throws -> Data? {
+        guard !providersLoadFailed, !providers.contains(where: { $0.id == id }) else {
+            throw ManagementAPIClient.ProviderConfigError.conflict
+        }
+        let families = try Self.v8Families(source)
+        let candidates = try Self.v8MarkedGroupFingerprints(in: families)[id] ?? []
+        guard candidates.count <= 1 else { throw ManagementAPIClient.ProviderConfigError.conflict }
+        guard candidates.count == 1,
+              let record = readV8SyncState().records.first(where: { $0.id == id }),
+              let digests = record.keyDigests, !digests.isEmpty else { return nil }
+        let owned = Set(digests)
+        for family in Self.v8ManagedFamilies {
+            var groups = families[family] as? [[String: Any]] ?? []
+            guard let index = groups.firstIndex(where: { Self.v8OwnerID($0) == id }) else { continue }
+            var group = groups[index]
+            guard let keys = group["keys"] as? [[String: Any]],
+                  keys.allSatisfy({ $0["api-key"] is String }) else {
+                throw ManagementAPIClient.ProviderConfigError.conflict
+            }
+            let retained = keys.filter { entry in
+                guard let key = entry["api-key"] as? String else { return true }
+                return !owned.contains(keyDigest(key))
+            }
+            guard retained.count < keys.count else { return nil }
+            if retained.isEmpty {
+                groups.remove(at: index)
+            } else {
+                // 组内手工密钥仍共享模型及高级配置；只解除 Quotio 标记，不重建存活注册。
+                group["keys"] = retained
+                if let name = group["name"] as? String,
+                   let marker = name.range(of: Self.v8OwnerMarker, options: .regularExpression) {
+                    let plain = name[..<marker.lowerBound].trimmingCharacters(in: .whitespaces)
+                    group["name"] = plain.isEmpty ? nil : plain
+                }
+                groups[index] = group
+            }
+            return try JSONSerialization.data(withJSONObject: ["api-keys": [family: groups]],
+                options: [.sortedKeys, .withoutEscapingSlashes])
+        }
+        return nil
+    }
+
+    /// 发请求前保存待确认的归属变化。只记录分组指纹与本地字段身份，不复制配置或密钥。
+    struct V8PendingSync: Codable {
+        struct Change: Codable {
+            let id: UUID
+            let before: String?
+            let after: String?
+            let fields: V8SyncedFields?
+        }
+        let changes: [Change]
+
+        enum Match: Equatable { case before, after, ambiguous }
+
+        func match(source: Data) throws -> Match {
+            let groups = try CustomProviderService.v8MarkedGroupFingerprints(in: CustomProviderService.v8Families(source))
+            if changes.allSatisfy({ groups[$0.id] ?? [] == ($0.after.map { [$0] } ?? []) }) { return .after }
+            if changes.allSatisfy({ groups[$0.id] ?? [] == ($0.before.map { [$0] } ?? []) }) { return .before }
+            return .ambiguous
+        }
+
+        func applying(to records: [UUID: V8SyncedFields]) -> [UUID: V8SyncedFields] {
+            var result = records
+            for change in changes { result[change.id] = change.fields }
+            return result
+        }
+    }
+
+    private struct V8SyncState: Codable {
+        var records: [V8SyncedFields]
+        var pending: V8PendingSync?
+    }
+
+    private func readV8SyncState() -> V8SyncState {
+        guard let data = defaults.data(forKey: v8SyncedFieldsKey) else { return .init(records: []) }
+        let decoder = JSONDecoder()
+        if let state = try? decoder.decode(V8SyncState.self, from: data) { return state }
+        return .init(records: (try? decoder.decode([V8SyncedFields].self, from: data)) ?? [])
+    }
+
+    private func saveV8SyncState(_ state: V8SyncState) throws {
+        defaults.set(try JSONEncoder().encode(state), forKey: v8SyncedFieldsKey)
+    }
+
+    /// 只按新鲜的磁盘快照重建归属，不发送请求、不回调接受状态、不推断运行目录已更新。
+    func reconcileV8ProviderSync(source: Data) throws {
+        var state = readV8SyncState()
+        guard let pending = state.pending else { return }
+        switch try pending.match(source: source) {
+        case .after:
+            state.records = Array(pending.applying(to: Self.indexedFields(state.records)).values)
+        case .before:
+            break
+        case .ambiguous:
+            // 同一标记被外部修改、复制或移到别处时不认领，也不自动覆盖。其它未标记账号不参与匹配。
+            throw ManagementAPIClient.ProviderConfigError.conflict
+        }
+        state.pending = nil
+        try saveV8SyncState(state)
+    }
+
+    func stageV8ProviderSync(source: Data, patch: Data, providers: [CustomProvider]) throws {
+        var state = readV8SyncState()
+        guard state.pending == nil else { throw ManagementAPIClient.ProviderConfigError.conflict }
+        state.pending = try makeV8PendingSync(source: source, patch: patch, providers: providers)
+        try saveV8SyncState(state)
+    }
+
+    func finishV8ProviderSync(accepted: Bool) throws {
+        var state = readV8SyncState()
+        guard let pending = state.pending else { return }
+        if accepted { state.records = Array(pending.applying(to: Self.indexedFields(state.records)).values) }
+        state.pending = nil
+        try saveV8SyncState(state)
+    }
+
+    private static func indexedFields(_ records: [V8SyncedFields]) -> [UUID: V8SyncedFields] {
+        records.reduce(into: [:]) { $0[$1.id] = $1 }
+    }
+
+    private static func v8Families(_ data: Data) throws -> [String: Any] {
+        guard let yaml = String(data: data, encoding: .utf8), let root = try Yams.load(yaml: yaml) as? [String: Any] else {
+            throw ManagementAPIClient.ProviderConfigError.conflict
+        }
+        guard let node = root["api-keys"], !(node is NSNull) else { return [:] }
+        guard let families = node as? [String: Any] else { throw ManagementAPIClient.ProviderConfigError.conflict }
+        return families
+    }
+
+    private static let v8ManagedFamilies = ["openai-compatibility", "claude", "gemini", "codex"]
+    nonisolated private static let v8OwnerMarker = #" \(Quotio [0-9A-Fa-f-]{36}\)$"#
+
+    private static func v8OwnerID(_ group: [String: Any]) -> UUID? {
+        guard let name = group["name"] as? String else { return nil }
+        return v8OwnerID(in: name, options: .regularExpression)
+    }
+
+    /// CPA 会把 OpenAI 兼容执行通道的组名转成小写；仅在读用量时允许标记大小写不同。
+    nonisolated static func v8ReportedOwnerID(in name: String) -> UUID? {
+        v8OwnerID(in: name, options: [.regularExpression, .caseInsensitive])
+    }
+
+    nonisolated private static func v8OwnerID(in name: String, options: String.CompareOptions) -> UUID? {
+        guard let range = name.range(of: v8OwnerMarker, options: options) else { return nil }
+        return UUID(uuidString: String(name[range].dropFirst(" (Quotio ".count).dropLast()))
+    }
+
+    private static func v8MarkedGroupFingerprints(in families: [String: Any]) throws -> [UUID: [String]] {
+        var fingerprints: [UUID: [String]] = [:]
+        // 只会写入本应用支持的族；仍检查其它数组中的标记，避免跨族复制被误判成唯一归属。
+        for (family, node) in families {
+            if v8ManagedFamilies.contains(family), !(node is [[String: Any]]), !(node is NSNull) {
+                throw ManagementAPIClient.ProviderConfigError.conflict
+            }
+            for group in families[family] as? [[String: Any]] ?? [] {
+                guard let id = v8OwnerID(group) else { continue }
+                // 完整组（含族、键顺序及外部字段）都须精确吻合，不能以相同名称或密钥存在作为接管条件。
+                let canonical = try JSONSerialization.data(withJSONObject: [family, group], options: [.sortedKeys])
+                fingerprints[id, default: []].append(ManagementAPIClient.providerConfigETag(canonical))
+                let keys = (group["keys"] as? [[String: Any]] ?? []).compactMap { $0["api-key"] as? String }
+                if Set(keys).count != keys.count { fingerprints[id, default: []].append("ambiguous") }
+            }
+        }
+        return fingerprints
+    }
+
+    func makeV8PendingSync(source: Data, patch: Data, providers: [CustomProvider]) throws -> V8PendingSync? {
+        let prior = try Self.v8Families(source)
+        let updates = try Self.v8Families(patch)
+        let before = try Self.v8MarkedGroupFingerprints(in: prior)
+        let after = try Self.v8MarkedGroupFingerprints(in: prior.merging(updates) { _, updated in updated })
+        let fields = Self.indexedFields(v8Fields(providers))
+        var changes: [V8PendingSync.Change] = []
+        for id in Set(before.keys).union(after.keys) where before[id] != after[id] {
+            guard (before[id]?.count ?? 0) <= 1, (after[id]?.count ?? 0) <= 1 else {
+                throw ManagementAPIClient.ProviderConfigError.conflict
+            }
+            changes.append(.init(id: id, before: before[id]?.first, after: after[id]?.first, fields: fields[id]))
+        }
+        return changes.isEmpty ? nil : V8PendingSync(changes: changes)
+    }
+
+    private func v8Fields(_ providers: [CustomProvider]) -> [V8SyncedFields] {
+        providers.map {
             V8SyncedFields(id: $0.id, models: $0.models.map {
                 V8ModelIdentity(id: $0.id, name: $0.name, alias: $0.effectiveAlias)
             },
@@ -221,7 +430,6 @@ final class CustomProviderService {
                                if let revision = key.weightRevision { result[keyDigest(key.apiKey)] = revision }
                            })
         }
-        UserDefaults.standard.set(try JSONEncoder().encode(records), forKey: v8SyncedFieldsKey)
     }
 
     /// 只把旧文件中位于 Quotio 专属注释区块的服务商视为可接管对象。
@@ -291,17 +499,27 @@ final class CustomProviderService {
         legacyOwnedProviderIDs: Set<UUID> = [],
         legacyOwnedKeys: [String: Set<String>] = [:]
     ) throws -> Data? {
-        let yaml = try String(contentsOfFile: configPath, encoding: .utf8)
-        guard let root = try Yams.load(yaml: yaml) as? [String: Any],
+        try makeV8ProviderPatch(source: Data(contentsOf: URL(fileURLWithPath: configPath)),
+                                managedProviders: managedProviders, previouslySynced: previouslySynced,
+                                legacyOwnedProviderIDs: legacyOwnedProviderIDs, legacyOwnedKeys: legacyOwnedKeys)
+    }
+
+    private func makeV8ProviderPatch(
+        source: Data, managedProviders: [CustomProvider], previouslySynced: [UUID: V8SyncedFields],
+        legacyOwnedProviderIDs: Set<UUID>, legacyOwnedKeys: [String: Set<String>]
+    ) throws -> Data? {
+        guard let yaml = String(data: source, encoding: .utf8), let root = try Yams.load(yaml: yaml) as? [String: Any],
               CPAConfigLayout.isMigratedV8(root) else {
             throw CustomProviderError.invalidProvider("CPA 配置尚未完成 v8 迁移")
         }
         let families = root["api-keys"] as? [String: Any] ?? [:]
-        let marker = #" \(Quotio [0-9A-Fa-f-]{36}\)$"#
-        func ownerID(_ group: [String: Any]) -> UUID? {
-            guard let name = group["name"] as? String, let range = name.range(of: marker, options: .regularExpression) else { return nil }
-            return UUID(uuidString: String(name[range].dropFirst(" (Quotio ".count).dropLast()))
-        }
+        let marker = Self.v8OwnerMarker
+        func ownerID(_ group: [String: Any]) -> UUID? { Self.v8OwnerID(group) }
+        let knownIDs = Set(previouslySynced.keys).union(managedProviders.map(\.id))
+        let markedIDs = Self.v8ManagedFamilies.flatMap { family in
+            (families[family] as? [[String: Any]] ?? []).compactMap(ownerID)
+        }.filter { knownIDs.contains($0) }
+        guard Set(markedIDs).count == markedIDs.count else { throw ManagementAPIClient.ProviderConfigError.conflict }
         // 协议切换是同一份 v8 PATCH 内的迁移：先取得旧组的完整高级字段作为目标组基线，
         // 再由原循环只撤下原族中本应用拥有的密钥；手工密钥留在旧族，不复制到新通道。
         var protocolSeeds: [UUID: [String: Any]] = [:]
@@ -603,6 +821,56 @@ final class CustomProviderService {
             withJSONObject: patch,
             options: [.sortedKeys, .withoutEscapingSlashes]
         )
+    }
+
+    /// 观测限于已知单组增删的真实目录变化，不声称已确认某一凭据或该选择器为独占路由。
+    struct V8CatalogObservation {
+        let selectors: Set<String>
+        let isAddition: Bool
+
+        func matches(_ catalog: Set<String>, beforeWrite: Bool) -> Bool {
+            (isAddition != beforeWrite) ? selectors.isSubset(of: catalog) : selectors.isDisjoint(with: catalog)
+        }
+    }
+
+    func v8CatalogObservation(source: Data, patch: Data) -> V8CatalogObservation? {
+        guard let yaml = String(data: source, encoding: .utf8),
+              let before = (try? Yams.load(yaml: yaml)) as? [String: Any],
+              let payload = (try? JSONSerialization.jsonObject(with: patch)) as? [String: Any], payload.count == 1,
+              let changes = payload["api-keys"] as? [String: Any], changes.count == 1,
+              let family = changes.keys.first, ["openai-compatibility", "claude", "codex"].contains(family),
+              let next = changes[family] as? [[String: Any]] else { return nil }
+        let previous = (before["api-keys"] as? [String: Any])?[family] as? [[String: Any]] ?? []
+        let addition = next.count == previous.count + 1
+        guard addition || previous.count == next.count + 1 else { return nil }
+        let larger = addition ? next : previous
+        let smaller = addition ? previous : next
+        let unchanged = (try? JSONSerialization.data(withJSONObject: smaller, options: [.sortedKeys]))
+        guard let unchanged else { return nil }
+        let candidates = larger.indices.filter { index in
+            guard let name = larger[index]["name"] as? String,
+                  name.range(of: #" \(Quotio [0-9A-Fa-f-]{36}\)$"#, options: .regularExpression) != nil,
+                  ((larger[index]["keys"] as? [[String: Any]])?.count == 1),
+                  larger[index]["disabled"] as? Bool != true,
+                  larger.filter({ ($0["name"] as? String)?.caseInsensitiveCompare(name) == .orderedSame }).count == 1
+            else { return false }
+            var retained = larger
+            retained.remove(at: index)
+            return (try? JSONSerialization.data(withJSONObject: retained, options: [.sortedKeys])) == unchanged
+        }
+        guard candidates.count == 1, let index = candidates.first,
+              let models = larger[index]["models"] as? [[String: Any]], !models.isEmpty else { return nil }
+        let prefix = larger[index]["prefix"] as? String ?? ""
+        guard prefix.isEmpty || family == "claude" else { return nil }
+        let selectors = models.compactMap { row -> String? in
+            let alias = row["alias"] as? String
+            return (alias?.isEmpty == false ? alias : row["name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        }
+        guard selectors.count == models.count else { return nil }
+        // OpenAI 官方 Key 可经 codex 执行器注册；执行器名不是模型前缀。
+        // Claude/GLM 的两个选择器都须实际从目录得到验证；这里的预期不会过滤目录，也不用于删除凭据。
+        let namespaced = prefix.isEmpty ? [] : selectors.map { "\(prefix)/\($0)" }
+        return V8CatalogObservation(selectors: Set(selectors + namespaced), isAddition: addition)
     }
 
     private func managedName(for provider: CustomProvider) -> String {

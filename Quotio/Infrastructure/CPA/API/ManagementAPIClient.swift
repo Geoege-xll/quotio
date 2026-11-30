@@ -4,6 +4,7 @@
 //
 
 import Foundation
+import CryptoKit
 
 actor ManagementAPIClient {
     /// 全部管理请求统一使用 CPA 8 的根路径；模型业务请求的 /v1 与管理版本独立。
@@ -161,7 +162,15 @@ actor ManagementAPIClient {
         pendingTasks[id]?.cancel()
     }
     
-    private func makeRequest(_ endpoint: String, method: String = "GET", body: Data? = nil, retryCount: Int = 0, contentType: String = "application/json") async throws -> Data {
+    private func makeRequest(_ endpoint: String, method: String = "GET", body: Data? = nil,
+                             contentType: String = "application/json") async throws -> Data {
+        try await makeRequestResponse(endpoint, method: method, body: body, contentType: contentType).0
+    }
+
+    private func makeRequestResponse(_ endpoint: String, method: String = "GET", body: Data? = nil,
+                                     retryCount: Int = 0, contentType: String = "application/json",
+                                     ifMatch: String? = nil)
+        async throws -> (Data, HTTPURLResponse) {
         try Task.checkCancellation()
         guard !isInvalidated else { throw CancellationError() }
         let requestId = String(UUID().uuidString.prefix(6))
@@ -185,6 +194,7 @@ actor ManagementAPIClient {
         request.httpMethod = method
         request.addValue("Bearer \(authKey)", forHTTPHeaderField: "Authorization")
         request.addValue(contentType, forHTTPHeaderField: "Content-Type")
+        if let ifMatch { request.setValue(ifMatch, forHTTPHeaderField: "If-Match") }
         // Force new connection to avoid stale connection issues after idle periods
         request.addValue("close", forHTTPHeaderField: "Connection")
         
@@ -201,6 +211,13 @@ actor ManagementAPIClient {
             
             guard 200...299 ~= httpResponse.statusCode else {
                 Self.log("[\(clientId)][\(requestId)] HTTP ERROR \(httpResponse.statusCode)")
+                // 服务商补丁含上游密钥；条件写入失败只保留状态，不透传任意服务端诊断。
+                if ifMatch != nil {
+                    if httpResponse.statusCode == 412 || httpResponse.statusCode == 409 {
+                        throw ProviderConfigError.conflict
+                    }
+                    throw APIError.httpError(httpResponse.statusCode)
+                }
                 // 未注册的 OAuth 插件与整个管理 API 不可用都可能是 404，保留官方错误码进行区分。
                 // 只取固定 provider_not_found 码，不展示包含账号或凭据的任意服务端正文。
                 if endpoint.hasPrefix("/oauth/auth-url"), httpResponse.statusCode == 404,
@@ -227,7 +244,7 @@ actor ManagementAPIClient {
                 throw APIError.httpError(httpResponse.statusCode)
             }
             
-            return data
+            return (data, httpResponse)
         } catch let error as URLError {
             Self.log("[\(clientId)][\(requestId)] URL ERROR: \(error.code.rawValue) - \(error.localizedDescription)")
             
@@ -243,7 +260,7 @@ actor ManagementAPIClient {
                 // Exponential backoff delay
                 // 取消必须中断退避，不能吞掉 CancellationError 后重新创建网络请求。
                 try await Task.sleep(nanoseconds: UInt64(backoffSeconds * 1_000_000_000))
-                return try await makeRequest(endpoint, method: method, body: body, retryCount: retryCount + 1, contentType: contentType)
+                return try await makeRequestResponse(endpoint, method: method, body: body, retryCount: retryCount + 1, contentType: contentType)
             }
             // 额度和目录的完成层需要区分超时与正常取消。仅在相关请求完成原重试后保留
             // URL 错误码；已有 OAuth、配置、用量请求仍使用原来的错误契约。
@@ -277,13 +294,17 @@ actor ManagementAPIClient {
 
     /// 官方配置写入必须返回 status=ok 与 config-version=8；仅收到 2xx 不足以宣称保存成功。
     /// 统一验证标量、配置树、迁移及 YAML 写入的确认，响应异常时不重复提交原修改。
-    private func mutateConfig(_ endpoint: String, method: String, body: Data?, contentType: String = "application/json") async throws {
+    @discardableResult
+    private func mutateConfig(_ endpoint: String, method: String, body: Data?,
+                              contentType: String = "application/json", ifMatch: String? = nil) async throws -> String? {
         struct Confirmation: Decodable { let status: String; let configVersion: Int
             enum CodingKeys: String, CodingKey { case status; case configVersion = "config-version" }
         }
-        let data = try await makeRequest(endpoint, method: method, body: body, contentType: contentType)
-        let confirmation = try JSONDecoder().decode(Confirmation.self, from: data)
-        guard confirmation.status == "ok", confirmation.configVersion == 8 else { throw APIError.invalidResponse }
+        let (data, response) = try await makeRequestResponse(endpoint, method: method, body: body,
+                                                            contentType: contentType, ifMatch: ifMatch)
+        guard let confirmation = try? JSONDecoder().decode(Confirmation.self, from: data),
+              confirmation.status == "ok", confirmation.configVersion == 8 else { throw APIError.invalidResponse }
+        return response.value(forHTTPHeaderField: "ETag")
     }
 
     /// 凭据与导入运维接口以 status=ok 确认完成，不能仅凭 HTTP 200 就让界面移除或新增账号。
@@ -612,12 +633,13 @@ actor ManagementAPIClient {
 
     // MARK: - CPA 模型别名
 
-    /// 必须读取完整 YAML，而非裁剪后的 ProxyConfig，防止保存时丢失凭据或未知配置。
-    /// 内容只交给配置服务解析，不输出到日志或界面。
-    func fetchModelAliasYAML() async throws -> String {
-        let data = try await makeRequest("/config.yaml")
-        guard let text = String(data: data, encoding: .utf8) else { throw APIError.invalidResponse }
-        return text
+    /// v8 返回投影后的 YAML，但同一响应的 ETag 来自磁盘原字节。没有强版本时仍可浏览，不能保存。
+    func fetchVersionedConfigYAML() async throws -> (yaml: String, version: ConfigVersion?) {
+        let path = "/config.yaml"
+        let (data, response) = try await makeRequestResponse(path)
+        guard response.statusCode == 200, response.url == URL(string: baseURL + path),
+              let text = String(data: data, encoding: .utf8) else { throw APIError.invalidResponse }
+        return (text, ConfigVersion(response.value(forHTTPHeaderField: "ETag")))
     }
 
     /// 官方 v8 的空 PATCH 会把仍可读取的旧版配置规范化并写回 v8 布局。
@@ -631,8 +653,60 @@ actor ManagementAPIClient {
         try await mutateConfig("/config", method: "PATCH", body: patch)
     }
 
-    /// v8 配置树的局部 PUT/DELETE 用于模型别名，避免整份 YAML 序列化清除手工注释。
-    /// 列表需要整体替换；缺失的旧字段在回滚时使用 DELETE，而不是写入 null。
+    enum ProviderConfigError: LocalizedError, Equatable {
+        case conflict, rejected, receiptUnknown
+
+        var errorDescription: String? {
+            switch self {
+            case .conflict: "accounts.providerSync.conflict".localizedStatic()
+            case .rejected: "cpaAliases.writeRejected".localizedStatic()
+            case .receiptUnknown: "cpaAliases.writeUnknown".localizedStatic()
+            }
+        }
+    }
+
+    /// CPA v8 只接受带引号的 SHA-256 强版本；弱 ETag、通配符、拼接头都不能作为写入依据。
+    nonisolated struct ConfigVersion: Equatable, Sendable {
+        let etag: String
+
+        init?(_ header: String?) {
+            guard let header, header.utf8.count == 66, header.first == "\"", header.last == "\"",
+                  header.utf8.dropFirst().dropLast().allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
+            else { return nil }
+            etag = header
+        }
+
+        init(rawSource: Data) {
+            etag = "\"" + SHA256.hash(data: rawSource).map { String(format: "%02x", $0) }.joined() + "\""
+        }
+    }
+
+    nonisolated static func providerConfigETag(_ source: Data) -> String { ConfigVersion(rawSource: source).etag }
+
+    func patchV8ProviderConfig(_ patch: Data, basedOn source: Data) async throws -> String {
+        let prior = ConfigVersion(rawSource: source)
+        // 服务商补丁必定改变源文件；没有新的强版本不能触发回调、认领归属或发布菜单。
+        guard let accepted = try await patchV8Config(patch, ifMatch: prior), accepted != prior else {
+            throw ProviderConfigError.receiptUnknown
+        }
+        return accepted.etag
+    }
+
+    /// 账号磁盘快照与别名 HTTP 快照共用唯一条件提交。2xx 的回执异常或传输中断都可能已落盘，绝不补发。
+    func patchV8Config(_ patch: Data, ifMatch version: ConfigVersion) async throws -> ConfigVersion? {
+        try Task.checkCancellation()
+        do {
+            return ConfigVersion(try await mutateConfig("/config", method: "PATCH", body: patch, ifMatch: version.etag))
+        } catch let error as ProviderConfigError {
+            throw error
+        } catch APIError.httpError(let status) where (400..<500).contains(status) && status != 408 {
+            throw ProviderConfigError.rejected
+        } catch {
+            throw ProviderConfigError.receiptUnknown
+        }
+    }
+
+    /// 仍供其他配置节点的局部写入使用；模型别名不再使用多次 PUT/DELETE。
     func putV8Config(path: [String], body: Data?) async throws {
         guard !path.isEmpty,
               path.allSatisfy({ !$0.isEmpty && $0.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") } }) else {
@@ -644,15 +718,6 @@ actor ManagementAPIClient {
         try await mutateConfig(endpoint, method: method, body: body)
     }
 
-    func saveModelAliasYAML(_ text: String) async throws {
-        try await mutateConfig("/config.yaml", method: "PUT", body: Data(text.utf8), contentType: "application/yaml")
-    }
-
-    /// v8 的 OAuth 别名属于配置树；局部 PUT 会持久化并热重载目录与请求路由。
-    func replaceOAuthModelAliases(_ data: Data) async throws {
-        try await putV8Config(path: ["oauth", "model-alias"], body: data)
-    }
-
     func fetchModelAliasDefinitions(channel: String) async throws -> Data {
         guard ["vertex", "aistudio", "antigravity", "claude", "codex", "kimi", "xai"].contains(channel) else {
             throw APIError.invalidURL
@@ -660,27 +725,26 @@ actor ManagementAPIClient {
         return try await makeRequest("/routing/model-definitions/\(channel)")
     }
 
-    /// /v1/models 使用代理客户端 API Key，不把管理密钥误当成业务凭据，也不从模型名猜测来源。
-    func fetchModelAliasCatalog() async throws -> [String] {
-        let keys = try await fetchAPIKeys()
-        // access.api-keys 为空时，CPA 的配置认证提供方不会注册；模型接口允许无认证访问。
-        // 此时仍读取目录且不发送 Authorization，绝不拿管理密钥填补业务认证值。
-        let key = keys.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty }
-        guard var components = URLComponents(string: baseURL) else { throw APIError.invalidURL }
+    /// 当前会话的精确管理节点先证明客户端密钥列表。缺省、无效条目和会话替换都不能降级为无认证。
+    func fetchCurrentLocalModelCatalog(isCurrent: @Sendable () async -> Bool) async throws -> [ModelCatalogEntry] {
+        guard var components = URLComponents(string: baseURL), components.scheme == "http",
+              ["127.0.0.1", "localhost", "[::1]"].contains(components.host ?? ""),
+              components.path == Self.managementPath, components.query == nil, components.fragment == nil,
+              components.user == nil, components.password == nil else { throw APIError.invalidURL }
         components.path = "/v1/models"
-        components.query = nil
         guard let url = components.url else { throw APIError.invalidURL }
+        guard await isCurrent() else { throw CancellationError() }
+        let keys = try await fetchConfirmedClientAPIKeys()
+        guard await isCurrent() else { throw CancellationError() }
         var request = URLRequest(url: url)
-        if let key { request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
+        if let key = keys.first { request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
         let (data, response) = try await data(for: request)
-        guard let response = response as? HTTPURLResponse else { throw APIError.invalidResponse }
-        // 额外的访问插件可能仍要求认证；保留实际状态，不把 401/403 误报成目录解码失败。
-        guard 200...299 ~= response.statusCode else { throw APIError.httpError(response.statusCode) }
-        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let models = root["data"] as? [[String: Any]] else { throw APIError.invalidResponse }
-        return models.compactMap { $0["id"] as? String }
+        guard await isCurrent() else { throw CancellationError() }
+        guard let response = response as? HTTPURLResponse, response.url == url else { throw APIError.invalidResponse }
+        guard response.statusCode == 200 else { throw APIError.httpError(response.statusCode) }
+        return try ModelCatalog.parse(data)
     }
-    
+
     /// Get debug mode status
     func getDebug() async throws -> Bool {
         try await configValue("observability/logs/debug", default: false)
@@ -761,6 +825,24 @@ actor ManagementAPIClient {
     
     func fetchAPIKeys() async throws -> [String] {
         try await configValue("access/api-keys", default: [])
+    }
+
+    nonisolated func isBound(to managementEndpoint: String) -> Bool { baseURL == managementEndpoint }
+
+    /// 只有成功返回的空数组才证明本会话未配置客户端密钥；不把缺失、null 或失败折叠为空。
+    func fetchConfirmedClientAPIKeys() async throws -> [String] {
+        let path = "/config/access/api-keys"
+        let (data, response) = try await makeRequestResponse(path)
+        // 只采信目标节点的原始成功响应，同源跳到其它管理路径也不是空密钥证明。
+        guard response.statusCode == 200, response.url == URL(string: baseURL + path) else {
+            throw APIError.invalidResponse
+        }
+        let keys = try JSONDecoder().decode([String].self, from: data)
+        // 不丢弃坏值后再把结果视为空；拒绝空、空白或不适合 Bearer 请求头的字符。
+        guard keys.allSatisfy({ !$0.isEmpty && $0.utf8.allSatisfy { (33...126).contains($0) } }) else {
+            throw APIError.invalidResponse
+        }
+        return keys
     }
     
     func addAPIKey(_ key: String) async throws {
@@ -854,7 +936,14 @@ final class ManagementSessionDelegate: NSObject, URLSessionDelegate, URLSessionT
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
         // 不通过另一个会话追随外部地址，原请求得到 3xx 后由调用方报告失败，不泄露认证头。
-        completionHandler(ManagementAPIClient.allowsRedirect(from: task.originalRequest?.url, to: request.url) ? request : nil)
+        let original = task.originalRequest
+        // 版本与精确响应节点绑定；目录密钥及条件写入不跟随同源重定向，也不重放 PATCH。
+        let exactPaths = ["/v1/models", "/v8/management/config.yaml", "/v8/management/config/access/api-keys"]
+        if original?.value(forHTTPHeaderField: "If-Match") != nil || exactPaths.contains(original?.url?.path ?? "") {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(ManagementAPIClient.allowsRedirect(from: original?.url, to: request.url) ? request : nil)
     }
     
     func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {

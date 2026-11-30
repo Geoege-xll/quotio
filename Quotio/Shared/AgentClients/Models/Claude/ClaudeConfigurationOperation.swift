@@ -14,6 +14,43 @@ nonisolated struct ClaudeConfigurationOperation: Sendable {
 
     var writesJSON: Bool { mode == .automatic && storage != .shellOnly }
     var writesShell: Bool { mode == .automatic && storage != .jsonOnly }
+
+    /// 现有 Shell writer 只能整段替换，不能为按字段操作安全合并 export。
+    /// `.both` 只在全部修改都属于 JSON 时可用，并且不更新 Shell；手动操作只生成 JSON 逐项说明。
+    func scopedStorageErrorKey(for writes: Set<ClaudeConfigurationWrite>) -> String? {
+        guard writesShell else { return nil }
+        if writes.contains(where: { !$0.environmentKeys.isEmpty }) {
+            return "agents.claude.scoped.shellPreservation"
+        }
+        if storage == .shellOnly {
+            return "agents.claudeCompatibility.requiresJSON"
+        }
+        return nil
+    }
+}
+
+/// 交互表单仅授权改动本次显式编辑的配置项。没有意图的历史服务入口仍沿用原迁移语义；
+/// 空集合和没有意图不同：前者不能因目录刷新或表单回填而取得磁盘字段的写权限。
+nonisolated enum ClaudeConfigurationWrite: Hashable, Sendable {
+    case connection, startupDefault, role(ModelSlot), roleName(ModelSlot), menu, discovery
+    case subagent, subagentForce, contextWindow, autoCompactPercentage, disableAutoCompact
+
+    /// 启动默认和 `/model` 菜单没有等价的 Shell 写入；它们只修改 JSON 根字段。
+    var environmentKeys: [String] {
+        switch self {
+        case .connection: ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"]
+        case .role(let slot):
+            ["", "_NAME", "_DESCRIPTION"].map { "ANTHROPIC_DEFAULT_\(slot.envSuffix)_MODEL" + $0 }
+        case .roleName(let slot): ["ANTHROPIC_DEFAULT_\(slot.envSuffix)_MODEL_NAME"]
+        case .discovery: ["CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"]
+        case .subagent: ["CLAUDE_CODE_SUBAGENT_MODEL"]
+        case .subagentForce: ["CLAUDE_CODE_SUBAGENT_MODEL_FORCE"]
+        case .contextWindow: ["CLAUDE_CODE_MAX_CONTEXT_TOKENS"]
+        case .autoCompactPercentage: ["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"]
+        case .disableAutoCompact: ["DISABLE_AUTO_COMPACT"]
+        case .startupDefault, .menu: []
+        }
+    }
 }
 
 /// 配置服务明确返回后续 Shell 动作，原 ViewModel 只执行，不再自行推断恢复／保存的清理条件。

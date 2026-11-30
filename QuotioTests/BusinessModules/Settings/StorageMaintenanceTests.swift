@@ -36,6 +36,8 @@ final class StorageMaintenanceTests: XCTestCase {
         let snapshot = try await StorageMaintenanceStore(databaseURL: url).inspect()
         XCTAssertEqual(snapshot.totalBytes, 0)
         XCTAssertTrue(snapshot.recordCounts.isEmpty)
+        XCTAssertTrue(snapshot.canClear(.callAnalytics), "首次采集前也可设定工具调用起点")
+        XCTAssertTrue(snapshot.canClear(.dashboard), "本地无用量也可清除 CPA 队列中的积压记录")
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
     }
 
@@ -48,6 +50,22 @@ final class StorageMaintenanceTests: XCTestCase {
         XCTAssertEqual(snapshot.recordCounts[.callAnalytics], 2)
         XCTAssertGreaterThan(snapshot.totalBytes, 0)
         XCTAssertEqual(try database.scalarInt("SELECT COUNT(*) FROM client_usage_records"), 2)
+    }
+
+    func testScanOnlyClientUsageCanBeClearedWithZeroDisplayedRecords() async throws {
+        let url = try location()
+        let database = try seededDatabase(url)
+        let store = StorageMaintenanceStore(databaseURL: url)
+        try database.execute("DELETE FROM client_usage_records WHERE scope='ledger'")
+        let before = try await store.inspect()
+        XCTAssertEqual(before.recordCounts[.clientUsage], 0)
+        XCTAssertTrue(before.canClear(.clientUsage))
+
+        _ = try await store.clearStatistics([.clientUsage])
+        let after = try await store.inspect()
+        XCTAssertEqual(after.recordCounts[.clientUsage], 0)
+        XCTAssertFalse(after.canClear(.clientUsage), "扫描输入和检查点已清除")
+        XCTAssertEqual(after.recordCounts[.dashboard], before.recordCounts[.dashboard])
     }
 
     func testClearClientModuleIncludesScanFactsButPreservesOtherModulesAndConfiguration() async throws {
@@ -140,12 +158,75 @@ final class StorageMaintenanceTests: XCTestCase {
 
     func testClearUninitializedModuleCreatesMigrationTombstonesWithoutOldImport() async throws {
         let url = try location()
-        let result = try await StorageMaintenanceStore(databaseURL: url).clearStatistics([.clientUsage, .dashboard, .callAnalytics])
+        let before = Date().addingTimeInterval(-1)
+        let result = try await StorageMaintenanceStore(databaseURL: url).clearStatistics(Set(AnalyticsStorageModule.allCases))
         let database = AnalyticsDatabase(url: url)
         XCTAssertEqual(result.totalDeletedCount, 0)
         XCTAssertTrue(try database.hasMigration("client-usage-ledger-v1"))
         XCTAssertTrue(try database.hasMigration("cpa-unified-storage-v1"))
         XCTAssertTrue(try database.hasMigration("call_analytics_json_v1"))
+
+        // 首次启动的新账本从磁盘读取清除边界，即使此前还没有 CPA 表、事件或缓存。
+        let after = Date().addingTimeInterval(1)
+        let reopened = UsageLedger(databaseURL: url)
+        let snapshot = try await reopened.ingest([
+            UsageRecord(timestamp: before, provider: "fixture", model: "queued", tokens: .init(input: 23)),
+            UsageRecord(timestamp: after, provider: "fixture", model: "new", tokens: .init(input: 7)),
+        ], collectedAt: after)
+        XCTAssertEqual(snapshot.buckets.map(\.model), ["new"])
+        XCTAssertEqual(snapshot.totals.totalTokens, 7)
+    }
+
+    func testFailedBoundaryWriteRollsBackCPAClear() async throws {
+        let url = try location()
+        let database = try seededDatabase(url)
+        try CPAUsageEventStore.recordClear(in: database, at: (100, 42))
+        try database.execute("""
+            CREATE TRIGGER reject_boundary BEFORE UPDATE ON cpa_usage_reset
+            BEGIN SELECT RAISE(ABORT, 'fixture boundary failure'); END
+            """)
+        do {
+            _ = try await StorageMaintenanceStore(databaseURL: url).clearStatistics([.dashboard])
+            XCTFail("清除边界写入失败后必须回滚 CPA 用量删除")
+        } catch let AnalyticsDatabase.DatabaseError.sqlite(_, message) {
+            XCTAssertEqual(message, "fixture boundary failure")
+        }
+        XCTAssertEqual(try database.scalarInt("SELECT COUNT(*) FROM cpa_events"), 1)
+        XCTAssertEqual(try database.scalarInt("SELECT COUNT(*) FROM cpa_daily_buckets"), 1)
+        XCTAssertEqual(try database.scalarInt("SELECT cleared_seconds FROM cpa_usage_reset"), 100)
+        XCTAssertEqual(try database.scalarInt("SELECT cleared_nanoseconds FROM cpa_usage_reset"), 42)
+        XCTAssertFalse(try database.hasMigration("cpa-unified-storage-v1"))
+    }
+
+    func testCPAExecutionTimesOnBothSidesOfClearInSameMillisecond() async throws {
+        let url = try location()
+        let cutoff: UsageRecord.ExecutionStart = (1_796_007_600, 123_500_000)
+        let database = AnalyticsDatabase(url: url)
+        try database.transaction { try CPAUsageEventStore.recordClear(in: database, at: cutoff) }
+        let batch = try JSONDecoder().decode(UsageQueueBatch.self, from: Data("""
+            [
+              {"timestamp":"2026-11-30T03:00:00.123499999Z","model":"before","tokens":{"total_tokens":3}},
+              {"timestamp":"2026-11-30T03:00:00.123500000Z","model":"equal","tokens":{"total_tokens":5}},
+              {"timestamp":"2026-11-30T11:00:00.123500001+08:00","model":"after","request_id":"new","tokens":{"total_tokens":7}},
+              {"timestamp":"2026-11-30T23:59:59.999999999Z","model":"midnight","tokens":{"total_tokens":11}}
+            ]
+            """.utf8))
+        XCTAssertEqual(batch.records.count, 4)
+        let newest = try XCTUnwrap(batch.records.first(where: { $0.model == "after" }))
+        XCTAssertEqual(newest.deduplicationID, "6cbb49eac7e9a09b365b1a63af2072f875d1435cf56564fe72467cac2baa6cb5",
+                       "使用旧毫秒时间生成的固定去重身份")
+        let roundTrip = try JSONDecoder().decode(UsageRecord.self, from: JSONEncoder().encode(newest))
+        XCTAssertEqual(roundTrip.deduplicationID, newest.deduplicationID)
+        XCTAssertEqual(roundTrip.executionStart?.nanoseconds, 123_500_001)
+
+        // 以 1 纳秒区分边界，且午夜前最后一纳秒仍进原日桶。
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let now = Date(timeIntervalSince1970: TimeInterval(cutoff.seconds))
+        let snapshot = try await UsageLedger(databaseURL: url, calendar: utc).ingest(batch.records, collectedAt: now)
+        XCTAssertEqual(snapshot.buckets.map(\.model).sorted(), ["after", "midnight"])
+        XCTAssertEqual(snapshot.buckets.map(\.day), [utc.startOfDay(for: now), utc.startOfDay(for: now)])
+        XCTAssertEqual(snapshot.totals.totalTokens, 18)
     }
 
     func testFailureRollsBackEverySelectedModuleAndMigrationMarker() async throws {
@@ -209,6 +290,8 @@ final class StorageMaintenanceTests: XCTestCase {
         XCTAssertNil(service.errorKey)
         XCTAssertFalse(service.isBusy)
         XCTAssertEqual(service.lastClearResult?.deletedCounts[.dashboard], 6)
+        XCTAssertEqual(service.snapshot?.recordCounts[.dashboard], 0)
+        XCTAssertEqual(service.snapshot?.recordCounts[.clientUsage], 1)
     }
 
     func testPreparationFailureResumesWithoutDeletingAnything() async throws {
@@ -237,6 +320,8 @@ final class StorageMaintenanceTests: XCTestCase {
         XCTAssertNil(service.messageKey)
         XCTAssertEqual(try database.scalarInt("SELECT COUNT(*) FROM cpa_events"), 0)
         XCTAssertNotNil(service.lastClearResult)
+        XCTAssertEqual(service.snapshot?.recordCounts[.dashboard], 0)
+        XCTAssertEqual(service.snapshot?.recordCounts[.clientUsage], 1)
     }
 
     func testCacheCleanupRetainsScanOnlyHistoryAndPreventsOverlappingDataDeletion() async throws {

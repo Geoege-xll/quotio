@@ -9,16 +9,80 @@ nonisolated enum AgentModelCatalogService {
     struct Selection: Sendable {
         let catalog: [AvailableModel]
         let candidates: [AvailableModel]
+
+        /// CPA 普通目录决定可选 ID；Claude 协议的目录可能是子集，仅按完全相同的 ID 补无值的容量。
+        /// 同一补充目录的重复行若不一致，就保留未知。补充记录不能新增候选或改变路由身份。
+        func fillingMissingContext(from other: Self) -> Self {
+            let additional = Dictionary(grouping: other.catalog, by: \.id)
+            func enrich(_ model: AvailableModel) -> AvailableModel {
+                guard model.contextWindow == nil, let matches = additional[model.id],
+                      let value = matches.first?.contextWindow, value > 0,
+                      matches.allSatisfy({ $0.contextWindow == value }) else { return model }
+                var result = model
+                result.contextWindow = value
+                return result
+            }
+            return Self(catalog: catalog.map(enrich), candidates: candidates.map(enrich))
+        }
     }
     /// 只接受原 HTTP 200 及合法目录正文；空列表如实返回，错误如实抛出，不读取候选静态兜底。
     @concurrent
-    static func fetchModelCatalog(proxyURL: String, apiKey: String, session: URLSession? = nil) async throws -> [ModelCatalogEntry] {
+    static func fetchModelCatalog(proxyURL: String, apiKey: String, session: URLSession? = nil,
+                                  verifiesCredential: Bool = false) async throws -> [ModelCatalogEntry] {
         guard let url = ModelCatalogClient.modelsURL(baseURL: proxyURL) else { throw URLError(.badURL) }
-        let (data, response) = try await ModelCatalogClient.fetch(url: url, apiKey: apiKey, session: session)
-        guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
+        return try parseCatalog(await ModelCatalogClient.fetch(url: url, apiKey: apiKey, session: session,
+                                                               verifiesCredential: verifiesCredential))
+    }
+
+    /// 未认证的读取不是通用回退；调用方必须已经证实请求属于当前无密钥的本机 CPA。
+    @concurrent
+    static func fetchConfirmedKeylessLocalCatalog(url: URL) async throws -> [ModelCatalogEntry] {
+        try parseCatalog(await ModelCatalogClient.fetchConfirmedKeylessLocalCPA(url: url))
+    }
+
+    /// Claude 目录只取所选来源的实际 ID。合法空列表是成功；非目录、错误正文及未完成分页都不能证明某 ID 缺席。
+    /// 不把服务端正文、认证头或 URL 放进错误；独立网关不触发 Copilot 或本机 CPA 管理请求。
+    @concurrent
+    static func fetchClaudeGatewaySelection(baseURL: String, token: String? = nil, apiKey: String? = nil,
+                                            session: URLSession? = nil) async throws -> Selection {
+        do {
+            let response = try await ModelCatalogClient.fetchClaudeGateway(
+                baseURL: baseURL, token: token, apiKey: apiKey, session: session)
+            return try claudeSelection(from: response)
+        } catch {
+            if Task.isCancelled || (error as? URLError)?.code == .cancelled { throw CancellationError() }
             throw URLError(.badServerResponse)
         }
-        return try ModelCatalog.parse(data)
+    }
+
+    /// 无密钥本地浏览不是 Claude 凭据验证；单独使用 CPA 已确认的本地目录入口。
+    @concurrent
+    static func fetchConfirmedKeylessClaudeBrowsingSelection(url: URL) async throws -> Selection {
+        try claudeSelection(from: await ModelCatalogClient.fetchConfirmedKeylessLocalCPA(url: url))
+    }
+
+    private static func claudeSelection(from response: (Data, URLResponse)) throws -> Selection {
+        guard let root = try JSONSerialization.jsonObject(with: response.0) as? [String: Any],
+              root["error"] == nil, root["has_more"] == nil || root["has_more"] as? Bool == false else {
+            throw URLError(.badServerResponse)
+        }
+        let entries = try parseCatalog(response)
+        guard entries.allSatisfy({ !$0.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
+            throw URLError(.badServerResponse)
+        }
+        let models = ModelCatalog.agentSetupModels(from: entries)
+        return Selection(catalog: models, candidates: models)
+    }
+
+    private static func parseCatalog(_ response: (Data, URLResponse)) throws -> [ModelCatalogEntry] {
+        guard (response.1 as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+        return try ModelCatalog.parse(response.0)
+    }
+
+    @concurrent
+    static func fetchConfirmedKeylessLocalSelection(url: URL) async throws -> Selection {
+        let catalog = try await fetchConfirmedKeylessLocalCatalog(url: url)
+        return await selection(from: catalog) { await CopilotQuotaFetcher().fetchUserAvailableModelIds() }
     }
 
     /// 候选映射后仍逐次查询 Copilot 可用模型：没有可用性证据时保留原候选，不能把账号缺失当作全部禁用。
@@ -37,12 +101,20 @@ nonisolated enum AgentModelCatalogService {
     @concurrent
     static func fetchModelSelection(
         proxyURL: String, apiKey: String, session: URLSession? = nil,
+        verifiesCredential: Bool = false,
         fetchCopilotModelIDs: @Sendable () async -> Set<String> = {
             await CopilotQuotaFetcher().fetchUserAvailableModelIds()
         }
     ) async throws -> Selection {
-        let parsedModels = ModelCatalog.agentSetupModels(from:
-            try await fetchModelCatalog(proxyURL: proxyURL, apiKey: apiKey, session: session))
+        let catalog = try await fetchModelCatalog(proxyURL: proxyURL, apiKey: apiKey, session: session,
+                                                 verifiesCredential: verifiesCredential)
+        return await selection(from: catalog, fetchCopilotModelIDs: fetchCopilotModelIDs)
+    }
+
+    @concurrent
+    private static func selection(from catalog: [ModelCatalogEntry],
+                                  fetchCopilotModelIDs: @Sendable () async -> Set<String>) async -> Selection {
+        let parsedModels = ModelCatalog.agentSetupModels(from: catalog)
         let availableCopilotModelIds = await fetchCopilotModelIDs()
         let candidates = parsedModels.filter { model in
             if model.provider == "github-copilot", !availableCopilotModelIds.isEmpty {

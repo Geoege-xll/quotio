@@ -5,7 +5,6 @@ import SwiftUI
 
 struct RoutingLastRequestTraceView: View {
     @Environment(QuotaViewModel.self) private var viewModel
-
     @Environment(CPARoutingViewModel.self) private var routing
     @State private var settings: MenuBarSettingsManager
     init(settings: MenuBarSettingsManager = .shared) { _settings = State(initialValue: settings) }
@@ -42,9 +41,12 @@ struct RoutingLastRequestTraceView: View {
                 }
 
                 if let event = latestEvent {
-                    Text(String(format: "routing.trace.lastAt".localized(), event.timestamp.formatted(date: .omitted, time: .standard)))
+                    Text(String(format: "routing.trace.lastAt".localized(),
+                                CPARoutingPresentation.executionTime(event.timestamp, timeZone: routing.timeZone)))
                         .font(.system(size: 10.5))
+                        .monospacedDigit()
                         .foregroundStyle(.secondary)
+                        .help(CPARoutingPresentation.executionTimeDetail(event.timestamp, timeZone: routing.timeZone))
                 } else {
                     Text("routing.trace.noRequests".localized())
                         .font(.system(size: 10.5))
@@ -91,11 +93,6 @@ struct RoutingLastRequestTraceView: View {
         .frame(minWidth: 46)
     }
 
-    private func accountName(_ event: CPAUsageEvent) -> String {
-        CPARoutingPresentation.accountName(for: event, files: viewModel.authFiles,
-            hidden: settings.hideSensitiveInfo)
-    }
-
     // MARK: - 2. Trace Steps: 最近一个请求是怎么路由的
 
     private var traceStepsSection: some View {
@@ -109,11 +106,10 @@ struct RoutingLastRequestTraceView: View {
                         content: step1Description(event: event)
                     )
 
-                    // Step 2: 已确认的执行账号；没有候选顺序时不推导选择理由。
-                    traceStepRow(
-                        bulletColor: Color.blue,
-                        icon: "person.crop.circle.badge.checkmark",
-                        content: step2Description(event: event)
+                    RoutingUpstreamIdentityView(
+                        provider: CPARoutingPresentation.upstreamProvider(for: event, providers: viewModel.configuredQuotaProviders),
+                        accountName: CPARoutingPresentation.upstreamAccountName(for: event, accounts: viewModel.authFiles,
+                                                                              hidden: settings.hideSensitiveInfo)
                     )
 
                     // Step 3: CPA 上报的上游执行结果。
@@ -122,13 +118,6 @@ struct RoutingLastRequestTraceView: View {
                         icon: event.outcome == .success ? "checkmark.circle.fill" : "xmark.circle.fill",
                         content: step3Description(event: event)
                     )
-                    // CPA 上报失败时直接在下方展示诊断原因与修复建议，无需二次点击折叠展开。
-                    if let explanation = CPAUsageFailureExplanation.make(for: event) {
-                        RoutingFailureDetailsView(explanation: explanation)
-                            .padding(.top, 4)
-                            .padding(.leading, 22)
-                            .accessibilityIdentifier("routing.latest.failureDetails")
-                    }
                 }
                 .padding(.leading, 4)
             } else {
@@ -161,26 +150,15 @@ struct RoutingLastRequestTraceView: View {
         }
     }
 
-    private func modelWithProvider(provider: String, model: String) -> String {
-        if provider.isEmpty || model.hasPrefix("\(provider)/") || model.contains("/") {
-            return model
-        }
-        return "\(provider)/\(model)"
-    }
-
     private func step1Description(event: CPAUsageEvent) -> String {
-        // User-Agent 仅提供产品分类，密钥只是入口凭据；未知客户端不按密钥猜名字。
-        let model = modelWithProvider(provider: event.provider, model: event.model)
-        return String(format: "routing.trace.executionInput".localized(),
-            CPARoutingPresentation.sourceName(for: event, hidden: settings.hideSensitiveInfo), model)
-    }
-
-    private func step2Description(event: CPAUsageEvent) -> String {
-        String(format: "routing.trace.executionAccount".localized(), accountName(event))
+        // 执行族和事件模型不能反推出客户端发送的选择器。
+        String(format: "routing.trace.recordedInput".localized(),
+               CPARoutingPresentation.sourceName(for: event, hidden: settings.hideSensitiveInfo),
+               CPARoutingPresentation.recordedModel(for: event))
     }
 
     private func step3Description(event: CPAUsageEvent) -> String {
-        // 缺失遥测保留未知；CPA 归一化状态码也不声称是厂商原始 HTTP 返回码。
+        // 缺失耗时保留未知；HTTP 状态与失败诊断由同一事件的请求展开明细展示。
         var latency = event.latency.map { "\(Int($0))ms" } ?? "routing.latency.unknown".localized()
         if event.outcome == .success {
             var metrics: [String] = []
@@ -197,9 +175,7 @@ struct RoutingLastRequestTraceView: View {
                 latency += " (\(metrics.joined(separator: " · ")))"
             }
         }
-        let status = CPAUsageFailureExplanation.make(for: event)?.summary
-            ?? event.context.statusCode.map { "HTTP \($0)" } ?? "routing.status.unknown".localized()
         return String(format: "routing.trace.executionResult".localized(),
-            CPARoutingPresentation.outcomeKey(event.outcome).localized(), latency, status)
+            CPARoutingPresentation.outcomeKey(event.outcome).localized(), latency)
     }
 }

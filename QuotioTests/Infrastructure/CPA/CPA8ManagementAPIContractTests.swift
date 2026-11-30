@@ -1,20 +1,34 @@
 import Foundation
+import os
 import XCTest
 @testable import QuotioPlus
 
 /// 按官方 v8 路由、原始 JSON 值和副作用验证实际 URLSession 请求，不访问真实账号或外部服务。
 /// 共用生命周期夹具，使 API 契约检查同时经过生产的鉴权、取消和重试实现。
 final class CPA8ManagementAPIContractTests: XCTestCase {
-    private func fixture(_ response: @escaping @Sendable (URLRequest, Int) -> LifecycleHTTPState.Response)
+    private func fixture(local: Bool = false, _ response: @escaping @Sendable (URLRequest, Int) -> LifecycleHTTPState.Response)
         -> (ManagementAPIClient, LifecycleHTTPState) {
-        let host = UUID().uuidString.lowercased() + ".invalid"
+        let host = local ? "127.0.0.1" : UUID().uuidString.lowercased() + ".invalid"
         let state = LifecycleHTTPState(response: response)
         LifecycleHTTPProtocol.register(state, host: host)
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [LifecycleHTTPProtocol.self]
-        let client = ManagementAPIClient(baseURL: ManagementAPIClient.managementURL(for: "https://" + host),
+        let client = ManagementAPIClient(baseURL: ManagementAPIClient.managementURL(for: (local ? "http://" : "https://") + host),
             authKey: "fixture-management", configuration: config)
         addTeardownBlock { await client.invalidate(); LifecycleHTTPProtocol.remove(host: host) }
+        return (client, state)
+    }
+
+    private func versionedFixture(tag: String?, nextTag: String? = nil, host: String = "127.0.0.1", baseURL: String = "http://127.0.0.1",
+                                  _ response: @escaping @Sendable (URLRequest, Int) -> LifecycleHTTPState.Response)
+        -> (ManagementAPIClient, LifecycleHTTPState) {
+        let state = LifecycleHTTPState(response: response)
+        VersionedConfigFixtureProtocol.register(state, tag: tag, nextTag: nextTag, host: host)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [VersionedConfigFixtureProtocol.self]
+        let client = ManagementAPIClient(baseURL: ManagementAPIClient.managementURL(for: baseURL),
+                                         authKey: "fixture-management", configuration: config)
+        addTeardownBlock { await client.invalidate(); VersionedConfigFixtureProtocol.remove(host: host) }
         return (client, state)
     }
 
@@ -79,6 +93,99 @@ final class CPA8ManagementAPIContractTests: XCTestCase {
         XCTAssertEqual(state.requestCount, 9)
     }
 
+    func testStrictClientKeyReadOnlyAcceptsAnExplicitArray() async throws {
+        let (client, state) = fixture { _, index in
+            switch index {
+            case 1: return .reply("[]")
+            case 2: return .reply(#"["fixture-client"]"#)
+            case 3: return .reply("null")
+            case 4: return .replyStatus(#"{"error":"not_found"}"#, 404)
+            default: return .replyStatus("fixture unauthorized", 401)
+            }
+        }
+        let empty = try await client.fetchConfirmedClientAPIKeys()
+        let keyed = try await client.fetchConfirmedClientAPIKeys()
+        XCTAssertTrue(empty.isEmpty)
+        XCTAssertEqual(keyed, ["fixture-client"])
+        for _ in 0..<3 {
+            do { _ = try await client.fetchConfirmedClientAPIKeys(); XCTFail("缺失、null 或失败不能授权匿名读取") }
+            catch {}
+        }
+        XCTAssertEqual(state.requestCount, 5)
+    }
+
+    @MainActor
+    func testKeylessConfirmationRejectsAnotherEndpointAndLateRuntimeReply() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let manager = CLIProxyManager(testingDirectory: directory)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let session = UUID(), nextSession = UUID()
+        manager.setRuntimeStateForTesting(running: true, sessionID: session)
+        let endpoint = try XCTUnwrap(ModelCatalogClient.modelsURL(baseURL: manager.baseURL + "/v1"))
+        let gate = LifecycleHTTPResponseGate()
+        let started = expectation(description: "同源管理节点收到读取")
+        let host = try XCTUnwrap(endpoint.host)
+        let state = LifecycleHTTPState { request, index in
+            guard request.url?.path == "/v8/management/config/access/api-keys" else { return .replyStatus("wrong path", 404) }
+            if index == 1 { return .reply("[]") }
+            started.fulfill()
+            return .deferred(gate)
+        }
+        LifecycleHTTPProtocol.register(state, host: host)
+        defer { LifecycleHTTPProtocol.remove(host: host) }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [LifecycleHTTPProtocol.self]
+        let management = ManagementAPIClient.managementURL(for: manager.baseURL)
+        let same = ManagementAPIClient(baseURL: management, authKey: "fixture-management", configuration: configuration)
+        let other = ManagementAPIClient(baseURL: "http://fixture.invalid" + ManagementAPIClient.managementPath,
+            authKey: "fixture-management", configuration: configuration)
+        addTeardownBlock { await same.invalidate(); await other.invalidate() }
+        do {
+            try await manager.confirmKeylessLocalCatalog(endpoint, session: session, using: other)
+            XCTFail("不能使用其它端点的空密钥响应")
+        } catch let error as URLError { XCTAssertEqual(error.code, .badURL) }
+        let nearby = endpoint.appendingPathComponent("shadow")
+        do {
+            try await manager.confirmKeylessLocalCatalog(nearby, session: session, using: same)
+            XCTFail("相似客户端目录不能接受原端点的密钥确认")
+        } catch is CancellationError {}
+        XCTAssertEqual(state.requestCount, 0)
+        try await manager.confirmKeylessLocalCatalog(endpoint, session: session, using: same)
+        let late = Task { try await manager.confirmKeylessLocalCatalog(endpoint, session: session, using: same) }
+        await fulfillment(of: [started], timeout: 2)
+        manager.setRuntimeStateForTesting(running: true, sessionID: nextSession)
+        gate.release(.reply("[]"))
+        do { try await late.value; XCTFail("同端口的新代理会话不能继承旧会话的空密钥确认") }
+        catch is CancellationError {}
+        XCTAssertEqual(state.requests.map(\.authorization), ["Bearer fixture-management", "Bearer fixture-management"])
+    }
+
+    func testConfirmedKeylessTransportOmitsAuthorizationAndRejectsOtherEndpoints() async throws {
+        let host = "127.0.0.1"
+        let state = LifecycleHTTPState { request, _ in
+            guard request.url?.path == "/v1/models" else { return .replyStatus("wrong route", 404) }
+            return .reply(#"{"data":[]}"#)
+        }
+        LifecycleHTTPProtocol.register(state, host: host)
+        defer { LifecycleHTTPProtocol.remove(host: host) }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [LifecycleHTTPProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let endpoint = try XCTUnwrap(URL(string: "http://127.0.0.1:8317/v1/models"))
+        let (body, _) = try await ModelCatalogClient.fetchConfirmedKeylessLocalCPA(url: endpoint, session: session)
+        XCTAssertTrue(try ModelCatalog.parse(body).isEmpty)
+        _ = try await ModelCatalogClient.fetch(url: endpoint, apiKey: "fixture-client", session: session)
+        for invalid in ["https://fixture.invalid/v1/models", "http://127.0.0.1:8317/v8/management/config",
+                        "http://127.0.0.1:8317/v1/models?external=1"] {
+            do {
+                _ = try await ModelCatalogClient.fetchConfirmedKeylessLocalCPA(url: XCTUnwrap(URL(string: invalid)), session: session)
+                XCTFail("非本机标准目录端点不能接受无密钥证明")
+            } catch let error as URLError { XCTAssertEqual(error.code, .badURL) }
+        }
+        XCTAssertEqual(state.requests.map(\.authorization), [nil, "Bearer fixture-client"])
+    }
+
     func testNewSettingsAndWeightUseV8ValuesWithoutRewritingCredentials() async throws {
         let (client, state) = fixture { request, _ in
             if request.httpMethod == "GET" { return .reply(#"{"files":[{"id":"fixture.json","name":"fixture.json","weight":0}]}"#) }
@@ -120,6 +227,274 @@ final class CPA8ManagementAPIContractTests: XCTestCase {
         do { try await client.setAuthFileWeight(name: "fixture.json", weight: 1_000_001); XCTFail("超出权重上限") }
         catch CPASettingsValidationError.invalidWeight {}
         XCTAssertEqual(state.requestCount, count, "本地校验失败不得发送请求")
+    }
+
+    func testProviderWriteUsesExactByteETagAndDoesNotRetryOrExposeConflictBody() async throws {
+        let source = Data("abc".utf8)
+        let etag = "\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\""
+        let (client, state) = fixture { request, _ in
+            guard request.httpMethod == "PATCH", request.url?.path == "/v8/management/config",
+                  request.value(forHTTPHeaderField: "If-Match") == etag else { return .replyStatus("{}", 400) }
+            return .replyStatus(#"{"message":"fixture-sensitive-diagnostic"}"#, 412)
+        }
+        do {
+            _ = try await client.patchV8ProviderConfig(Data("{}".utf8), basedOn: source)
+            XCTFail("陈旧补丁不能成功或在同一次操作中重试")
+        } catch ManagementAPIClient.ProviderConfigError.conflict {
+            XCTAssertEqual(state.requestCount, 1)
+        }
+    }
+
+    func testProviderWriteRequiresNewStrongReceiptAndDoesNotRetryUnclearOrRejectedWrites() async throws {
+        let source = Data("previous source".utf8)
+        let old = ManagementAPIClient.providerConfigETag(source)
+        let new = ManagementAPIClient.providerConfigETag(Data("accepted source".utf8))
+        let cases: [(tag: String?, status: Int, hasAcceptedReceipt: Bool)] = [
+            (new, 200, true), (nil, 200, false), ("W/" + new, 200, false),
+            (old, 200, false), (new, 400, false)
+        ]
+        for item in cases {
+            let host = UUID().uuidString.lowercased() + ".invalid"
+            let (client, state) = versionedFixture(tag: item.tag, host: host, baseURL: "https://" + host) { _, _ in
+                .replyStatus(#"{"status":"ok","config-version":8}"#, item.status)
+            }
+            do {
+                let receipt = try await client.patchV8ProviderConfig(Data("{}".utf8), basedOn: source)
+                XCTAssertTrue(item.hasAcceptedReceipt)
+                XCTAssertEqual(receipt, new)
+            } catch ManagementAPIClient.ProviderConfigError.rejected {
+                XCTAssertEqual(item.status, 400)
+            } catch ManagementAPIClient.ProviderConfigError.receiptUnknown {
+                XCTAssertEqual(item.status, 200)
+                XCTAssertFalse(item.hasAcceptedReceipt)
+            }
+            XCTAssertEqual(state.requests.map(\.method), ["PATCH"])
+        }
+    }
+
+    @MainActor
+    func testAliasCreateUsesSameResponseETagAndOnePatchIncludingEffort() async throws {
+        // 版本号本身不能证明结构已完成 v8 迁移；模拟官方 GET 返回的嵌套映射。
+        let projected = "config-version: 8\nserver: {}\nmanagement: {}\noauth: {}\n"
+        let tag = ManagementAPIClient.ConfigVersion(rawSource: Data("# raw source".utf8))
+        XCTAssertNotEqual(tag, ManagementAPIClient.ConfigVersion(rawSource: Data(projected.utf8)))
+        let (client, state) = versionedFixture(tag: tag.etag) { request, _ in
+            switch request.url?.path {
+            case "/v8/management/config.yaml": return .reply(projected)
+            case "/v8/management/config/access/api-keys": return .reply("[]")
+            case "/v1/models": return .reply(#"{"data":[{"id":"base-model"}]}"#)
+            case "/v8/management/credentials": return .reply(#"{"files":[{"name":"fixture.json","provider":"codex","disabled":false}]}"#)
+            case "/v8/management/routing/model-definitions/codex": return .reply(#"[{"id":"base-model","reasoning_levels":["high"]}]"#)
+            case "/v8/management/config":
+                XCTAssertEqual(request.value(forHTTPHeaderField: "If-Match"), tag.etag)
+                return .reply(#"{"status":"ok","config-version":8}"#)
+            default: return .fail(.unsupportedURL)
+            }
+        }
+        let service = CPAModelAliasService(client: client, isCurrent: { true })
+        let before = try await service.load()
+        let version = try XCTUnwrap(before.revision)
+        let result = try await service.create(source: XCTUnwrap(before.sources.first), alias: "base-high",
+                                              effort: "high", expectedRevision: version)
+        XCTAssertEqual(result.alias, "base-high")
+        let writes = state.requests.filter { $0.method != "GET" }
+        XCTAssertEqual(writes.map(\.method), ["PATCH"])
+        XCTAssertEqual(state.requests.filter { $0.url.path.hasSuffix("/config.yaml") }.count, 2, "加载和提交各读取一次版本")
+        let body = try XCTUnwrap(json(XCTUnwrap(writes.first)) as? [String: Any])
+        let oauth = (body["oauth"] as? [String: Any])?["model-alias"] as? [String: [[String: Any]]]
+        XCTAssertEqual(oauth?["codex"]?.first?["alias"] as? String, "base-high")
+        let rules = ((body["requests"] as? [String: Any])?["payload"] as? [String: [[String: Any]]])?["override"]
+        XCTAssertEqual((rules?.first?["params"] as? [String: String])?["reasoning.effort"], "high")
+    }
+
+    @MainActor
+    func testAliasDeleteClearsOnlyItsChannelAndPreservesSharedRuleTargets() async throws {
+        let tag = ManagementAPIClient.ConfigVersion(rawSource: Data("raw source".utf8))
+        for shared in [false, true] {
+            let models = shared ? #"[{name: tuned, protocol: codex}, {name: tuned, protocol: openai, future-selector: yes}]"#
+                                : #"[{name: tuned, protocol: codex}]"#
+            let extra = shared ? "        future-rule: keep\n" : ""
+            let yaml = """
+            config-version: 8
+            server: {}
+            management: {}
+            oauth:
+              model-alias:
+                codex: [{name: base, alias: tuned, fork: true}]
+                claude: [{name: manual, alias: unrelated, future-alias: keep}]
+            requests:
+              payload:
+                override:
+                  - models: \(models)
+                    params: {reasoning.effort: high}
+            """ + "\n" + extra
+            let (client, state) = versionedFixture(tag: tag.etag) { request, _ in
+                switch request.url?.path {
+                case "/v8/management/config.yaml": return .reply(yaml)
+                case "/v8/management/config/access/api-keys": return .reply("[]")
+                case "/v1/models": return .reply(#"{"data":[{"id":"tuned"}]}"#)
+                case "/v8/management/credentials": return .reply(#"{"files":[]}"#)
+                case "/v8/management/config": return .reply(#"{"status":"ok","config-version":8}"#)
+                default: return .fail(.unsupportedURL)
+                }
+            }
+            let service = CPAModelAliasService(client: client, isCurrent: { true })
+            let before = try await service.load()
+            let tuned = try XCTUnwrap(before.aliases.first { $0.alias == "tuned" })
+            _ = try await service.delete(tuned, expectedRevision: XCTUnwrap(before.revision))
+            let writes = state.requests.filter { $0.method != "GET" }
+            XCTAssertEqual(writes.map(\.method), ["PATCH"])
+            let body = try XCTUnwrap(json(XCTUnwrap(writes.first)) as? [String: Any])
+            let channels = try XCTUnwrap((body["oauth"] as? [String: Any])?["model-alias"] as? [String: [[String: Any]]])
+            XCTAssertEqual(Array(channels.keys), ["codex"])
+            XCTAssertEqual(channels["codex"]?.count, 0)
+            let rules = try XCTUnwrap(((body["requests"] as? [String: Any])?["payload"] as? [String: [[String: Any]]])?["override"])
+            if !shared { XCTAssertTrue(rules.isEmpty); continue }
+            XCTAssertEqual(rules.first?["future-rule"] as? String, "keep")
+            let selectors = try XCTUnwrap(rules.first?["models"] as? [[String: Any]])
+            XCTAssertEqual(selectors.count, 1)
+            XCTAssertEqual(selectors.first?["protocol"] as? String, "openai")
+            XCTAssertNotNil(selectors.first?["future-selector"])
+        }
+    }
+
+    @MainActor
+    func testAliasDeleteSkipsWriteWithoutStrongETagAndNeverRetriesConflictOrUnknownReceipt() async throws {
+        let strong = ManagementAPIClient.ConfigVersion(rawSource: Data("raw".utf8))
+        let yaml = "config-version: 8\nserver: {}\nmanagement: {}\noauth: {model-alias: {codex: [{name: base, alias: tuned}]}}\n"
+        for (tag, code) in [(nil as String?, 200), ("W/" + strong.etag, 200), ("\"not-a-hash\"", 200),
+                            (strong.etag, 409), (strong.etag, 412), (strong.etag, 200)] {
+            let (client, state) = versionedFixture(tag: tag) { request, _ in
+                switch request.url?.path {
+                case "/v8/management/config.yaml": return .reply(yaml)
+                case "/v8/management/config/access/api-keys": return .reply("[]")
+                case "/v1/models": return .reply(#"{"data":[{"id":"tuned"}]}"#)
+                case "/v8/management/credentials": return .reply(#"{"files":[]}"#)
+                case "/v8/management/config": return .replyStatus(#"{"message":"fixture-sensitive-diagnostic"}"#, code)
+                default: return .fail(.unsupportedURL)
+                }
+            }
+            let service = CPAModelAliasService(client: client, isCurrent: { true })
+            let before = try await service.load()
+            do {
+                _ = try await service.delete(XCTUnwrap(before.aliases.first), expectedRevision: strong)
+                XCTFail("缺少版本、冲突或丢回执不能当成已接受")
+            } catch let error as CPAModelAliasService.ValidationError {
+                XCTAssertNotEqual(tag, strong.etag)
+                XCTAssertEqual(error.key, "cpaAliases.versionUnavailable")
+            } catch let error as ManagementAPIClient.ProviderConfigError {
+                XCTAssertEqual(error, code == 200 ? .receiptUnknown : .conflict)
+                XCTAssertFalse(error.localizedDescription.contains("fixture-sensitive-diagnostic"))
+            }
+            XCTAssertEqual(state.requests.filter { $0.method != "GET" }.map(\.method), tag == strong.etag ? ["PATCH"] : [])
+        }
+    }
+
+    @MainActor
+    func testAliasAcceptanceSurvivesFailedAndSupersededCatalogAndPreservesIndependentDraft() async throws {
+        let defaultsName = "quotio-alias-catalog-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsName))
+        let temporaryHome = FileManager.default.temporaryDirectory.appendingPathComponent(defaultsName)
+        let root = QuotaViewModel(directAuthService: DirectAuthFileService(authDirectory: temporaryHome),
+            startsBackgroundServices: false, modeManager: OperatingModeManager(defaults: defaults),
+            menuBarSettings: MenuBarSettingsManager(defaults: defaults), refreshSettings: RefreshSettingsManager(defaults: defaults),
+            warmupSettings: WarmupSettingsManager(defaults: defaults),
+            notificationManager: NotificationManager(testDefaults: defaults, notificationSink: { _ in }))
+        let manager = root.proxyManager
+        let previousRunning = manager.proxyStatus.running, previousSession = manager.runtimeSessionID
+        defer {
+            manager.setRuntimeStateForTesting(running: previousRunning, sessionID: previousSession)
+            defaults.removePersistentDomain(forName: defaultsName)
+            try? FileManager.default.removeItem(at: temporaryHome)
+        }
+        let setup = AgentSetupViewModel(configurationService: AgentConfigurationService(homeDirectory: temporaryHome),
+            fetchModels: { _, _ in XCTFail("不能重读独立端点"); return [] })
+        setup.selectedAgent = .codexCLI
+        var draft = AgentConfiguration(agent: .codexCLI, proxyURL: "https://independent.invalid/v1", apiKey: "fixture-client")
+        draft.codexModel = "saved-slot"
+        setup.currentConfiguration = draft
+        root.setAgentSetupViewModelForTesting(setup)
+        let host = try XCTUnwrap(URL(string: manager.baseURL)?.host)
+        let oldVersion = ManagementAPIClient.ConfigVersion(rawSource: Data("before".utf8))
+        let newVersion = ManagementAPIClient.ConfigVersion(rawSource: Data("after".utf8))
+        for scenario in ["failed", "replaced", "observed"] {
+            manager.setRuntimeStateForTesting(running: true, sessionID: UUID())
+            let gate = LifecycleHTTPResponseGate()
+            let started = XCTestExpectation(description: "\(scenario) 的写后目录读取到达")
+            let reads = OSAllocatedUnfairLock(initialState: 0)
+            let committed = OSAllocatedUnfairLock(initialState: false)
+            let after: LifecycleHTTPState.Response = scenario == "failed"
+                ? .replyStatus("fixture-error", 503) : .reply(#"{"data":[]}"#)
+            let (client, state) = versionedFixture(tag: oldVersion.etag, nextTag: newVersion.etag, host: host, baseURL: manager.baseURL) { request, _ in
+                switch request.url?.path {
+                case "/v8/management/config.yaml":
+                    let aliases = committed.withLock { $0 } ? "[]" : "[{name: base, alias: tuned}]"
+                    return .reply("config-version: 8\nserver: {}\nmanagement: {}\noauth: {model-alias: {codex: \(aliases)}}\n")
+                case "/v8/management/config/access/api-keys": return .reply("[]")
+                case "/v8/management/credentials": return .reply(#"{"files":[]}"#)
+                case "/v8/management/config":
+                    committed.withLock { $0 = true }
+                    return .reply(#"{"status":"ok","config-version":8}"#)
+                case "/v1/models":
+                    if !committed.withLock({ $0 }) { return .reply(#"{"data":[{"id":"tuned"}]}"#) }
+                    let i = reads.withLock { $0 += 1; return $0 }
+                    if i == 1 {
+                        started.fulfill()
+                        return .deferred(gate)
+                    }
+                    return after
+                default: return .fail(.unsupportedURL)
+                }
+            }
+            root.setAuthImportClientForTesting(client)
+            await root.refreshDashboardModels()
+            XCTAssertEqual(root.modelCatalog.entries.map(\.id), ["tuned"])
+            let store = CPAModelAliasesViewModel()
+            await store.load(host: root)
+            let entry = try XCTUnwrap(store.aliases.first)
+            let deletion = Task { await store.delete(entry) }
+            await fulfillment(of: [started], timeout: 2)
+            XCTAssertEqual(store.status, .acceptedPending, "运行读取返回前必须已显示接受")
+            XCTAssertTrue(root.modelCatalog.entries.isEmpty, "回执后应立即废弃共享目录中的旧 ID")
+            if scenario == "observed" {
+                let concurrent = root.invalidateModelsAfterCPAAccountChange(source: root.refreshContext())
+                XCTAssertEqual(concurrent?.refreshVisibleCatalog, true, "原目录已清空时，并发回执仍需安排刷新")
+                // 第二次回执废弃前一轮刷新令牌，按生产调用顺序由新令牌读取并提交共享目录。
+                await root.refreshModelsAfterCPAAccountChange(concurrent)
+                XCTAssertTrue(root.modelCatalog.isEmptyLiveResult)
+            }
+            if scenario == "replaced" { manager.setRuntimeStateForTesting(running: true, sessionID: UUID()) }
+            gate.release(after)
+            await deletion.value
+            XCTAssertEqual(store.status, scenario == "observed" ? .observed : .acceptedPending)
+            XCTAssertEqual(setup.currentConfiguration?.codexModel, "saved-slot")
+            XCTAssertEqual(state.requests.filter { $0.method != "GET" }.map(\.method), ["PATCH"])
+            XCTAssertEqual(root.modelCatalog.isEmptyLiveResult, scenario == "observed")
+            XCTAssertEqual(root.modelCatalog.lastFetchFailed, scenario == "failed")
+            if scenario == "failed" { XCTAssertEqual(store.errorMessage, "cpaAliases.catalogUnavailable".localized()) }
+        }
+    }
+
+    func testCatalogFailsClosedBeforeBusinessRequestForInvalidKeysOrIndependentEndpoint() async throws {
+        let (unbound, foreign) = fixture { _, _ in .reply("[]") }
+        do { _ = try await unbound.fetchCurrentLocalModelCatalog { true }; XCTFail("独立端点不能借用本机目录读取") }
+        catch APIError.invalidURL { }
+        XCTAssertEqual(foreign.requestCount, 0)
+        let bad: [(String, Int)] = [("null", 200), ("{}", 200), ("[]", 202), (#"{"error":"not_found"}"#, 404),
+                                   (#"["valid"," "]"#, 200), (#"[""]"#, 200), (#"[false]"#, 200)]
+        for (body, code) in bad {
+            let (client, state) = fixture(local: true) { _, _ in .replyStatus(body, code) }
+            do { _ = try await client.fetchCurrentLocalModelCatalog { true }; XCTFail("无效节点不能自动降级") }
+            catch { }
+            XCTAssertEqual(state.requests.map { $0.url.path }, ["/v8/management/config/access/api-keys"])
+        }
+        let (empty, state) = fixture(local: true) { request, _ in
+            .reply(request.url?.path == "/v1/models" ? #"{"data":[]}"# : "[]")
+        }
+        let result = try await empty.fetchCurrentLocalModelCatalog { true }
+        XCTAssertTrue(result.isEmpty, "成功的空目录是有效结果")
+        XCTAssertEqual(state.requestCount, 2)
+        XCTAssertNil(state.requests.last?.authorization)
     }
 
     func testConfigurationWritesUseRawValuesAndDeleteInsteadOfNull() async throws {
@@ -276,11 +651,11 @@ final class CPA8ManagementAPIContractTests: XCTestCase {
     }
 
     func testCatalogUsesClientCredentialAndKeepsTheV1BusinessProtocol() async throws {
-        let (client, state) = fixture { request, _ in
+        let (client, state) = fixture(local: true) { request, _ in
             request.url?.path == "/v1/models" ? .reply(#"{"data":[{"id":"opaque-model"}]}"#) : .reply(#"["fixture-client"]"#)
         }
-        let models = try await client.fetchModelAliasCatalog()
-        XCTAssertEqual(models, ["opaque-model"])
+        let models = try await client.fetchCurrentLocalModelCatalog(isCurrent: { true })
+        XCTAssertEqual(models.map(\.id), ["opaque-model"])
         XCTAssertEqual(state.requests.map { $0.url.path }, ["/v8/management/config/access/api-keys", "/v1/models"])
         XCTAssertEqual(state.requests.map(\.authorization), ["Bearer fixture-management", "Bearer fixture-client"])
     }
@@ -338,11 +713,11 @@ final class CPA8ManagementAPIContractTests: XCTestCase {
         try await valid.migrateLegacyConfigToV8()
         try await valid.patchV8Config(Data(#"{"routing":{"strategy":"fill-first"}}"#.utf8))
         try await valid.putV8Config(path: ["requests", "payload", "override"], body: Data("[]".utf8))
-        try await valid.replaceOAuthModelAliases(Data("{}".utf8))
-        try await valid.saveModelAliasYAML("config-version: 8\n")
+        let version = ManagementAPIClient.ConfigVersion(rawSource: Data("raw".utf8))
+        let receipt = try await valid.patchV8Config(Data("{}".utf8), ifMatch: version)
+        XCTAssertNil(receipt, "合法接受回执缺 ETag 仍被接受，但不能确认运行态")
         XCTAssertEqual(state.requests.map { $0.url.path }, ["/v8/management/config", "/v8/management/config",
-            "/v8/management/config/requests/payload/override", "/v8/management/config/oauth/model-alias", "/v8/management/config.yaml"])
-        XCTAssertEqual(state.requests.last?.contentType, "application/yaml")
+            "/v8/management/config/requests/payload/override", "/v8/management/config"])
         for response in [#"{"status":"ok","config-version":7}"#, #"{"status":"error","config-version":8}"#, "{}"] {
             let (invalid, attempts) = fixture { _, _ in .reply(response) }
             do { try await invalid.setDebug(true); XCTFail("不完整或非 v8 确认不能当成保存成功") }
@@ -463,21 +838,21 @@ final class CPA8ManagementAPIContractTests: XCTestCase {
     }
 
     func testEmptyClientKeyListStillLoadsPublicModelCatalogWithoutManagementKey() async throws {
-        let (client, state) = fixture { request, _ in
+        let (client, state) = fixture(local: true) { request, _ in
             request.url?.path == "/v1/models" ? .reply(#"{"data":[{"id":"public-model"}]}"#) : .reply("[]")
         }
-        let models = try await client.fetchModelAliasCatalog()
-        XCTAssertEqual(models, ["public-model"])
+        let models = try await client.fetchCurrentLocalModelCatalog(isCurrent: { true })
+        XCTAssertEqual(models.map(\.id), ["public-model"])
         XCTAssertEqual(state.requests.map { $0.url.path }, ["/v8/management/config/access/api-keys", "/v1/models"])
         XCTAssertEqual(state.requests.first?.authorization, "Bearer fixture-management")
         XCTAssertNil(state.requests.last?.authorization, "没有业务密钥时不使用管理密钥，也不发送空 Bearer")
     }
 
     func testAdditionalCatalogAuthenticationFailureRetainsHTTPStatusWithoutKeyFallback() async {
-        let (client, state) = fixture { request, _ in
+        let (client, state) = fixture(local: true) { request, _ in
             request.url?.path == "/v1/models" ? .replyStatus(#"{"error":"missing credentials"}"#, 401) : .reply("[]")
         }
-        do { _ = try await client.fetchModelAliasCatalog(); XCTFail("额外认证提供方的拒绝不能被忽略") }
+        do { _ = try await client.fetchCurrentLocalModelCatalog(isCurrent: { true }); XCTFail("额外认证提供方的拒绝不能被忽略") }
         catch APIError.httpError(let status) { XCTAssertEqual(status, 401) }
         catch { XCTFail("应保留业务 HTTP 状态：\(error)") }
         XCTAssertEqual(state.requestCount, 2)
@@ -577,4 +952,45 @@ final class CPA8ManagementAPIContractTests: XCTestCase {
         XCTAssertTrue(row.canResetCooldown)
         XCTAssertEqual(row.cooldownSummary, "claude-3-5-sonnet (2m5s)")
     }
+}
+
+/// 沿用共用夹具的请求记录与延迟门，仅在本契约测试补充受控 ETag 响应；不修改共享夹具或启动监听端口。
+private final class VersionedConfigFixtureProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var fixtures: [String: (state: LifecycleHTTPState, tag: String?, nextTag: String?)] = [:]
+    static func register(_ state: LifecycleHTTPState, tag: String?, nextTag: String?, host: String) {
+        lock.withLock { fixtures[host] = (state, tag, nextTag) }
+    }
+    static func remove(host: String) { lock.withLock { _ = fixtures.removeValue(forKey: host) } }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        guard let host = request.url?.host, let fixture = Self.lock.withLock({ Self.fixtures[host] }) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        let response = fixture.state.next(request)
+        let patched = fixture.state.requests.contains { $0.method == "PATCH" }
+        respond(response, tag: patched ? (fixture.nextTag ?? fixture.tag) : fixture.tag)
+    }
+
+    private func respond(_ response: LifecycleHTTPState.Response, tag: String?) {
+        switch response {
+        case .reply(let body): reply(body, status: 200, tag: tag)
+        case .replyStatus(let body, let status): reply(body, status: status, tag: tag)
+        case .fail(let code): client?.urlProtocol(self, didFailWithError: URLError(code))
+        case .deferred(let gate): gate.receive { [weak self] in self?.respond($0, tag: tag) }
+        default: client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
+        }
+    }
+
+    private func reply(_ body: String, status: Int, tag: String?) {
+        let headers = tag.map { ["ETag": $0] }
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: headers)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
 }

@@ -60,7 +60,7 @@ nonisolated struct CallAnalyticsReport {
     let rankings: [CallAnalyticsRanking]
     let trend: [CallAnalyticsTrendPoint]
     let unused: [CallAnalyticsUnusedItem]
-    /// 首次扫描失败/来源缺失时没有统计依据；只有成功读取或已有历史条目才能显示计数。
+    /// 已提交清除可立即显示零；常规采集则仍需要成功读取或已有历史条目作为计数依据。
     let canDisplayTotals: Bool
     let hasReadFailures: Bool
     var totalCalls: Int { entries.reduce(0) { $0 + $1.count } }
@@ -86,7 +86,7 @@ nonisolated struct CallAnalyticsReport {
         }
         let relevantStatuses = snapshot.sources.filter { source == nil || $0.source == source }
         let readableSources = Set(relevantStatuses.filter { $0.available && $0.errorCode == nil }.map(\.source))
-        canDisplayTotals = !entries.isEmpty || !readableSources.isEmpty
+        canDisplayTotals = snapshot.isResetBaseline == true || !entries.isEmpty || !readableSources.isEmpty
         hasReadFailures = relevantStatuses.contains { $0.errorCode != nil }
         var rows: [String: CallAnalyticsRanking] = [:]
         for entry in entries {

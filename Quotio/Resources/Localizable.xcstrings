@@ -286,6 +286,40 @@
     "127.0.0.1 (Localhost)" : {
 
     },
+    "a11y.disclosure.collapsed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Collapsed"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已收起"
+          }
+        }
+      }
+    },
+    "a11y.disclosure.expanded" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Expanded"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已展开"
+          }
+        }
+      }
+    },
     "about.description" : {
       "comment" : "关于页说明，%@ 为 Bundle 的应用显示名称。",
       "extractionState" : "stale",
@@ -510,6 +544,193 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "密钥 %lld"
+          }
+        }
+      }
+    },
+    "accounts.providerSync.catalogScope" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The account list and CPA’s running model catalog are separate. Models registered outside Quotio can remain available in CPA."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "账号列表与 CPA 的运行模型目录是两回事。未出现在 Quotio 账号列表中的注册，仍可能向 CPA 提供模型。"
+          }
+        }
+      }
+    },
+    "accounts.providerSync.conflict" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Saved locally. CPA configuration changed elsewhere; no changes were overwritten."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已在本地保存。CPA 配置已被其他操作修改，本次未覆盖。"
+          }
+        }
+      }
+    },
+    "accounts.providerSync.insufficient" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "CPA accepted the write. Runtime effect could not be confirmed."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "CPA 已接受写入，但证据不足，尚未确认运行态生效。"
+          }
+        }
+      }
+    },
+    "accounts.providerSync.localFailed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The local account change was not saved. CPA was not contacted for this change."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "本地账号更改未保存，本次未提交至 CPA。"
+          }
+        }
+      }
+    },
+    "accounts.providerSync.localSaved" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Saved locally. Waiting to check CPA configuration."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已在本地保存，等待核对 CPA 配置。"
+          }
+        }
+      }
+    },
+    "accounts.providerSync.noChange" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Saved locally. No CPA configuration change was needed."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已在本地保存，CPA 磁盘配置无需修改；未核实运行态。"
+          }
+        }
+      }
+    },
+    "accounts.providerSync.observed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "CPA accepted the write and the model catalog changed. The upstream credential is not verified."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "CPA 已接受写入，且已观察到模型目录变化；上游凭据未确认。"
+          }
+        }
+      }
+    },
+    "accounts.providerSync.observing" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "CPA accepted the write. Checking the running service…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "CPA 已接受写入，正在核对运行态…"
+          }
+        }
+      }
+    },
+    "accounts.providerSync.rejected" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Saved locally. CPA rejected the configuration change."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已在本地保存，但 CPA 拒绝了配置更改。"
+          }
+        }
+      }
+    },
+    "accounts.providerSync.stopped" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Saved locally. CPA is stopped."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已在本地保存，CPA 当前未运行。"
+          }
+        }
+      }
+    },
+    "accounts.providerSync.unconfirmed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Saved locally. The result of CPA synchronization was not confirmed."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已在本地保存，CPA 同步结果尚未确认。"
           }
         }
       }
@@ -2872,6 +3093,635 @@
         }
       }
     },
+    "agents.claude.scoped.connection" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gateway connection"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "网关连接"
+          }
+        }
+      }
+    },
+    "agents.claude.scoped.contextCLI" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Follows Claude Code"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "跟随 Claude Code"
+          }
+        }
+      }
+    },
+    "agents.claude.scoped.contextExplicit" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Specified [1m]"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已指定 [1m]"
+          }
+        }
+      }
+    },
+    "agents.claude.scoped.contextInherited" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inherits [1m] from role"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "继承角色的 [1m]"
+          }
+        }
+      }
+    },
+    "agents.claude.scoped.contextNotListed" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ID not in current directory"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "当前目录无此 ID"
+          }
+        }
+      }
+    },
+    "agents.claude.scoped.contextProvenance" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "To request 1M for a model, enter its exact ID with [1m]. The gateway’s report is not an upstream capacity check. The custom window in Advanced is separate."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "如需为某模型指定 1M，请输入精确 ID 并附加 [1m]。网关报告不代表上游容量；高级区的自定义窗口为独立设置。"
+          }
+        }
+      }
+    },
+    "agents.claude.scoped.contextReported" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Directory reports %@ tokens"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "目录报告：%@ 令牌"
+          }
+        }
+      }
+    },
+    "agents.claude.scoped.contextReported200K" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Directory reports %@ tokens (may be a CPA default)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "目录报告：%@ 令牌（可能为 CPA 缺省值）"
+          }
+        }
+      }
+    },
+    "agents.claude.scoped.contextSavedProjection" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Saved [1m] from previous catalog"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "历史目录生成的 [1m]"
+          }
+        }
+      }
+    },
+    "agents.claude.scoped.contextUnknown" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Directory capacity unknown"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "目录容量未知"
+          }
+        }
+      }
+    },
+    "agents.claude.scoped.contextUnverified" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Directory not verified"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "目录未验证"
+          }
+        }
+      }
+    },
+    "agents.claude.scoped.externalAuthentication" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Quotio does not run the existing key helper or send custom authentication headers. Manage this connection in Claude Code settings."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Quotio 不运行已有密钥助手或发送自定义认证头。请在 Claude Code 设置中管理此连接。"
+          }
+        }
+      }
+    },
+    "agents.claude.scoped.forcedModel" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "An existing ANTHROPIC_MODEL override takes precedence over settings.json’s model. It will be kept."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已有 ANTHROPIC_MODEL 覆盖优先于 settings.json 的 model，将原样保留。"
+          }
+        }
+      }
+    },
+    "agents.claude.scoped.gatewayAPIKey" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "API key (x-api-key)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "API 密钥（x-api-key）"
+          }
+        }
+      }
+    },
+    "agents.claude.scoped.gatewayEmpty" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Model directory verified. The gateway returned an empty list."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "模型目录已验证，网关返回了空列表。"
+          }
+        }
+      }
+    },
+    "agents.claude.scoped.gatewayToken" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bearer token"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bearer 访问令牌"
+          }
+        }
+      }
+    },
+    "agents.claude.scoped.gatewayUnavailable" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could not verify the model directory. Existing choices are unchanged."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "模型目录不可用，原有选择未改变。"
+          }
+        }
+      }
+    },
+    "agents.claude.scoped.gatewayUnverified" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Model directory not verified for this connection."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "当前连接的模型目录尚未验证。"
+          }
+        }
+      }
+    },
+    "agents.claude.scoped.gatewayVerified" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Model directory verified. No inference request was sent."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "模型目录已验证，未发送推理请求。"
+          }
+        }
+      }
+    },
+    "agents.claude.scoped.includeConnection" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Include connection in write"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "将连接加入写入"
+          }
+        }
+      }
+    },
+    "agents.claude.scoped.invalidEndpoint" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enter an HTTP or HTTPS gateway URL without credentials, a query, or a fragment."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请输入不含凭据、查询参数或片段的 HTTP 或 HTTPS 网关地址。"
+          }
+        }
+      }
+    },
+    "agents.claude.scoped.keylessBrowsing" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Browsing a confirmed keyless local CPA directory. Saving a Claude gateway connection still requires a credential."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "当前仅浏览已确认无密钥的本机 CPA 目录；保存 Claude 网关连接仍需凭据。"
+          }
+        }
+      }
+    },
+    "agents.claude.scoped.menu" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "/model menu"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "/model 菜单"
+          }
+        }
+      }
+    },
+    "agents.claude.scoped.menu.append" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Append directory models"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "追加目录模型"
+          }
+        }
+      }
+    },
+    "agents.claude.scoped.menu.curated" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Replace with directory"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "用目录替换"
+          }
+        }
+      }
+    },
+    "agents.claude.scoped.menu.native" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keep existing"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "保留现有设置"
+          }
+        }
+      }
+    },
+    "agents.claude.scoped.menuChanged" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The menu output is unavailable or has changed. Review the preview before applying. Your draft is unchanged."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "菜单输出不可用或已变化。请核对预览后再应用，草稿仍保留。"
+          }
+        }
+      }
+    },
+    "agents.claude.scoped.menuInfo" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Claude Code filters native discovery; it is not the CPA directory. New menu rows use exact gateway IDs without adding [1m]. Replacing hides built-in and discovered options without changing model access."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Claude Code 会筛选原生发现结果，与 CPA 目录不同。新增菜单项使用精确网关 ID，不附加 [1m]。替换会隐藏内置和发现选项，不改变模型访问权限。"
+          }
+        }
+      }
+    },
+    "agents.claude.scoped.noEdits" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No changes to write. Existing Claude Code settings will be kept."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "没有待写入的修改，现有 Claude Code 设置将保留。"
+          }
+        }
+      }
+    },
+    "agents.claude.scoped.redactedPreview" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Apply these entries individually to the file shown above. ‘set’ adds or replaces a value; ‘append’ adds rows without replacing existing ones; ‘remove’ deletes a key; ‘enterCredentials’ requires entering your own credentials. Other fields stay as they are. This list is not an executable script or a replacement settings file."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请按路径逐项修改上方文件：set 新增或替换值；append 保留原条目并追加；remove 删除键；enterCredentials 需要自行填入凭据。其他字段保持原样。此清单不是可执行脚本，也不能替换整个配置文件。"
+          }
+        }
+      }
+    },
+    "agents.claude.scoped.reviewLabel" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Review only"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "仅供审阅"
+          }
+        }
+      }
+    },
+    "agents.claude.scoped.reviewMenu" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Use latest menu preview"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "采用最新菜单预览"
+          }
+        }
+      }
+    },
+    "agents.claude.scoped.selectionMissing" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The verified directory no longer lists a model selected for this write. Choose another model to continue; your draft is kept."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已验证的目录不再包含本次选中的模型。请选择其他模型后继续，草稿仍保留。"
+          }
+        }
+      }
+    },
+    "agents.claude.scoped.shellPreservation" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose JSON to apply these field edits without replacing unrelated Shell settings."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请选择 JSON，以应用本次修改而不替换无关的 Shell 设置。"
+          }
+        }
+      }
+    },
+    "agents.claude.scoped.storageInfo" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Startup model and /model menu changes require settings.json. For those edits, choosing Both still leaves Shell untouched. Connection, role and Advanced edits require JSON here because Shell could replace other exports."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "启动默认与 /model 菜单必须写入 settings.json；仅修改这些字段时即使选择“两者”，Shell 也保持不变。连接、角色及高级设置请用 JSON，避免替换 Shell 中的其他环境变量。"
+          }
+        }
+      }
+    },
+    "agents.claude.scoped.verifyDirectory" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verify model directory"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "验证模型目录"
+          }
+        }
+      }
+    },
+    "agents.claude.scoped.writePreview" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Write preview"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "写入预览"
+          }
+        }
+      }
+    },
     "agents.claudeCompatibility.conflicts" : {
       "comment" : "客户端配置提示：仅翻译说明，模型 ID、配置键和原始值保持不变。",
       "extractionState" : "manual",
@@ -5064,6 +5914,40 @@
         }
       }
     },
+    "agents.models.catalogLoading" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reading the model catalog…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在读取模型目录…"
+          }
+        }
+      }
+    },
+    "agents.models.catalogUnconfirmed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The model catalog for this service is not confirmed."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "尚未确认当前服务的模型目录。"
+          }
+        }
+      }
+    },
     "agents.models.clientKeyRequired" : {
       "comment" : "客户端 key 未就绪时阻止代理配置覆盖已有认证；管理密钥不能替代。",
       "extractionState" : "stale",
@@ -5215,6 +6099,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "刷新模型列表"
+          }
+        }
+      }
+    },
+    "agents.models.savedUnavailable" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unavailable in the current catalog"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "当前目录中不可用"
           }
         }
       }
@@ -12727,6 +13628,23 @@
         }
       }
     },
+    "cpaAliases.acceptedPending" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "CPA accepted the write. The running model catalog has not confirmed the change yet."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "CPA 已接受写入，运行中的模型目录尚未确认更改。"
+          }
+        }
+      }
+    },
     "cpaAliases.actualModel" : {
       "extractionState" : "stale",
       "localizations" : {
@@ -12829,6 +13747,23 @@
         }
       }
     },
+    "cpaAliases.catalogUnavailable" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The running model catalog could not be read. Refresh to try again."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法读取运行中的模型目录，请刷新后重试。"
+          }
+        }
+      }
+    },
     "cpaAliases.changed" : {
       "extractionState" : "stale",
       "localizations" : {
@@ -12859,6 +13794,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "选择 CPA 当前可用的原模型"
+          }
+        }
+      }
+    },
+    "cpaAliases.conflict" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "CPA configuration changed elsewhere. Nothing was overwritten. Refresh before trying again."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "CPA 配置已被其他操作修改，本次未覆盖。请刷新后再试。"
           }
         }
       }
@@ -13084,6 +14036,23 @@
         }
       }
     },
+    "cpaAliases.observed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "CPA accepted the write and the running model catalog reflected the change."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "CPA 已接受写入，且已在运行中的模型目录观察到更改。"
+          }
+        }
+      }
+    },
     "cpaAliases.partialCatalog" : {
       "extractionState" : "stale",
       "localizations" : {
@@ -13114,6 +14083,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "OAuth 别名已更新，但 YAML 参数未保存成功。请刷新查看当前状态后重试。"
+          }
+        }
+      }
+    },
+    "cpaAliases.reloadNeeded" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The current CPA configuration could not be read. Refresh to try again."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法读取当前 CPA 配置，请刷新后重试。"
           }
         }
       }
@@ -13318,6 +14304,57 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "所选模型不支持此思考强度，请刷新模型能力。"
+          }
+        }
+      }
+    },
+    "cpaAliases.versionUnavailable" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No reliable CPA configuration version was returned. Refresh before editing."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "CPA 未返回可靠的配置版本，请刷新后再编辑。"
+          }
+        }
+      }
+    },
+    "cpaAliases.writeRejected" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The change was not submitted or CPA rejected it. Refresh before trying again."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "更改未提交或被 CPA 拒绝。请刷新后再试。"
+          }
+        }
+      }
+    },
+    "cpaAliases.writeUnknown" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "CPA did not confirm the write. It may have been saved. Refresh before trying again."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未收到 CPA 的写入确认，更改可能已保存。请刷新后再试。"
           }
         }
       }
@@ -27192,6 +28229,91 @@
         }
       }
     },
+    "routing.credential.accountIdentifier" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Account %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "账号 %@"
+          }
+        }
+      }
+    },
+    "routing.credential.accountUnconfirmed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Account unconfirmed"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "账号未确认"
+          }
+        }
+      }
+    },
+    "routing.credential.apiKey" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "API Key"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "API 密钥"
+          }
+        }
+      }
+    },
+    "routing.credential.keyIdentifier" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Key %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Key %@"
+          }
+        }
+      }
+    },
+    "routing.credential.oauth" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OAuth"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OAuth 登录"
+          }
+        }
+      }
+    },
     "routing.detail.account" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -27222,6 +28344,57 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "请求关联"
+          }
+        }
+      }
+    },
+    "routing.detail.executedAccount" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Upstream account"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "上游账号"
+          }
+        }
+      }
+    },
+    "routing.detail.executionFamily" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "CPA execution family"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "CPA 执行通道"
+          }
+        }
+      }
+    },
+    "routing.detail.recordedModel" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Recorded model"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "事件记录的模型"
           }
         }
       }
@@ -27260,6 +28433,23 @@
         }
       }
     },
+    "routing.detail.startTime" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Start time"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "开始时间"
+          }
+        }
+      }
+    },
     "routing.detail.status" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -27273,6 +28463,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "CPA 上报状态"
+          }
+        }
+      }
+    },
+    "routing.detail.upstreamIdentity" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Upstream credential type"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "上游凭据类型"
           }
         }
       }
@@ -28586,6 +29793,40 @@
         }
       }
     },
+    "routing.provider.title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Upstream provider"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "上游服务商"
+          }
+        }
+      }
+    },
+    "routing.provider.unconfirmed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Provider unconfirmed"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "服务商未确认"
+          }
+        }
+      }
+    },
     "routing.requests.aliasMapped" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -28898,13 +30139,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Upstream accounts"
+            "value" : "Upstream providers"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "上游账号"
+            "value" : "上游服务商"
           }
         }
       }
@@ -29000,13 +30241,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%@ · %@ · CPA reported status: %@"
+            "value" : "%@ · %@"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%@ · %@ · CPA 上报状态：%@"
+            "value" : "%@ · %@"
           }
         }
       }
@@ -29051,13 +30292,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Execution time: %@"
+            "value" : "Start time %@ · Local time"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "执行时间：%@"
+            "value" : "开始时间 %@ · 本机时间"
           }
         }
       }
@@ -29143,6 +30384,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "近实时分发事件"
+          }
+        }
+      }
+    },
+    "routing.trace.recordedInput" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ · %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ · %@"
           }
         }
       }
@@ -37231,13 +38489,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Compress Database"
+            "value" : "Reclaim Space"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "压缩数据库"
+            "value" : "回收空间"
           }
         }
       }
@@ -37248,13 +38506,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Database compaction completed. Free disk space reclaimed."
+            "value" : "Database compaction completed. Storage usage updated."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "数据库压缩已完成，空闲磁盘空间已返还系统。"
+            "value" : "数据库整理完成，存储占用已更新。"
           }
         }
       }
@@ -37367,13 +38625,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Selected analytics data cleared. If you cleared Call Analytics, only tool calls started after the clear will count. Usage Statistics can still reimport source logs."
+            "value" : "Selected analytics data cleared. If you cleared Call Analytics, only tool calls started after the clear will count."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "所选统计数据已清除。若清除了调用分析，只计入清除后发起的工具调用。用量统计仍可重新导入源日志。"
+            "value" : "所选统计数据已清除。若清除了调用分析，只计入清除后发起的工具调用。"
           }
         }
       }
@@ -37384,13 +38642,30 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Analytics data was cleared, but refreshing failed. Please reopen the analytics page."
+            "value" : "Analytics data was cleared, but some views could not refresh. Refresh the storage overview or reopen the analytics page."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "统计数据已清除，但页面刷新失败；请重新打开统计页面。"
+            "value" : "统计数据已清除，但部分数据未能刷新。可刷新存储概况，或重新打开统计页。"
+          }
+        }
+      }
+    },
+    "storage.data.clearedModules" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cleared %@. Storage overview updated."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已清除%@，存储概况已更新。"
           }
         }
       }
@@ -37418,13 +38693,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This will clear: %@. This cannot be undone. Client source logs are kept. If Call Analytics is selected, only tool calls started after the clear will count. Usage Statistics may reimport existing history."
+            "value" : "This will clear: %@. This cannot be undone. Client source logs are kept. If Call Analytics is selected, only tool calls started after the clear will count."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "将清除：%@。此操作无法撤销，客户端源日志不会删除。若选择调用分析，只计入清除后发起的工具调用。用量统计可能重新导入现存历史。"
+            "value" : "将清除：%@。此操作无法撤销，客户端源日志会保留。若选择调用分析，只计入清除后发起的工具调用。"
           }
         }
       }
@@ -37469,13 +38744,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Clears only the selected modules’ local analytics, indexes, and scan progress. Accounts, settings, model prices, and client source logs are kept. If cleared, Call Analytics counts only tool calls started after the clear, even after refresh or restart. Usage Statistics can still reimport history from source logs that remain."
+            "value" : "Counts show saved records or aggregate rows. Clearing a module removes its local analytics, indexes, and scan progress. Accounts, settings, model prices, and client source logs are kept."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "仅清除所选模块的本地统计、索引与扫描进度，保留账户、配置、模型价格和客户端源日志。清除调用分析后，即使刷新或重启，也只计入清除后发起的工具调用。用量统计仍可从保留的源日志重新导入历史。"
+            "value" : "行数表示已保存的记录或汇总。清除会移除所选模块的本地统计、索引和扫描进度，保留账号、配置、模型价格及客户端源日志。"
           }
         }
       }
@@ -37639,13 +38914,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Usage Statistics"
+            "value" : "Legacy Client Usage Data"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "用量统计"
+            "value" : "旧版客户端用量残留"
           }
         }
       }
@@ -37656,13 +38931,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Dashboard"
+            "value" : "CPA Usage Statistics"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "仪表盘"
+            "value" : "用量统计（CPA）"
           }
         }
       }
@@ -37696,6 +38971,57 @@
         }
       }
     },
+    "storage.module.scope.callAnalytics" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Analytics › Call Analytics. Clearing sets a new start for tool-call statistics."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "统计分析 › 调用分析。清除后重新设定工具调用统计起点。"
+          }
+        }
+      }
+    },
+    "storage.module.scope.dashboard" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Usage Statistics, Dashboard, and Routing Center use these CPA records."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "用量统计、仪表盘和路由中心共用的 CPA 记录。"
+          }
+        }
+      }
+    },
+    "storage.module.scope.quotaHistory" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Saved account quota samples."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "保存的账号额度历史采样。"
+          }
+        }
+      }
+    },
     "storage.operation.running" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -37719,13 +39045,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Size includes the database and its transaction log. Row counts represent saved requests or aggregate rows, not the number of calls."
+            "value" : "Size includes the database and its transaction log. After clearing records, use Reclaim Space to compact free pages."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "大小包含数据库与事务日志。行数表示已保存的请求记录或统计汇总行，不等于调用次数。"
+            "value" : "大小包含数据库和事务日志。清除记录后可使用「回收空间」整理数据库空闲页。"
           }
         }
       }
@@ -37760,6 +39086,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "%@ 条记录"
+          }
+        }
+      }
+    },
+    "storage.records.withAuxiliaryData" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ records · Auxiliary data can be cleared"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 条记录 · 还有辅助数据可清除"
           }
         }
       }

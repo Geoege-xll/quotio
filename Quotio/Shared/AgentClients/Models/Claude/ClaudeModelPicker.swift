@@ -107,6 +107,45 @@ nonisolated struct ClaudeModelPickerConfiguration: Codable, Equatable, Sendable 
 }
 
 extension AgentConfiguration {
+    /// 稳定序列化只用于比较实际菜单字段；对象键排序不改变条目顺序或扩展字段。
+    nonisolated static func claudeMenuSnapshot(_ value: Any?) throws -> Data? {
+        try value.map { try JSONSerialization.data(withJSONObject: $0, options: [.sortedKeys, .fragmentsAllowed]) }
+    }
+
+    /// 追加原样保留现有行（包括未知扩展和重复行），替换只重建受控选项；两者均保留已知对象的根扩展。
+    /// 新增行按实际 ID 稳定排序。标签和说明不决定路由身份，目录返回的容量不生成 `[1m]`。
+    nonisolated func scopedClaudeMenu(from models: [AvailableModel]) throws -> Data? {
+        guard claudeWrites?.contains(.menu) == true else { return nil }
+        let mode = claudeModelPicker.mode
+        guard mode == .append || mode == .curated else { return nil }
+        let original = try claudeMenuBaseline.map { try JSONSerialization.jsonObject(with: $0, options: [.fragmentsAllowed]) }
+        var menu = original as? [String: Any] ?? [:]
+        var options: [[String: Any]] = []
+        if mode == .append, original != nil {
+            guard original is [String: Any] else { throw URLError(.cannotParseResponse) }
+            if let existing = menu["options"] {
+                guard let rows = existing as? [[String: Any]], rows.allSatisfy({ $0["model"] is String }) else {
+                    throw URLError(.cannotParseResponse)
+                }
+                options = rows
+            }
+        }
+        var seen = Set(options.compactMap { $0["model"] as? String })
+        for row in ClaudePublishedMenu.rows(from: models) {
+            // ID 按原样比较；手工同名行不会因目录出现同名条目而被接管。
+            guard let id = row["model"], seen.insert(id).inserted else { continue }
+            options.append(row)
+        }
+        if mode == .curated {
+            // 替换必须有可写入的实际选项；合法空目录仍可验证连接，但不能生成全空的替换菜单。
+            guard !options.isEmpty else { throw URLError(.cannotParseResponse) }
+            menu["replaceBuiltInOptions"] = true
+        }
+        // 追加只增加行，不改已有的内置项可见性，包括历史精选菜单的替换开关。
+        menu["options"] = options
+        return try Self.claudeMenuSnapshot(menu)
+    }
+
     /// 三个角色共用 _NAME 与 modelPicker 的自动标题；额外模型优先使用用户名称。
     /// 角色名始终按角色区分，因此两个角色指向同一模型时不会生成相同的自动标题。
     nonisolated func claudePickerLabel(for option: ClaudeModelPickerOption) -> String {

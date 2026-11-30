@@ -65,6 +65,148 @@ final class ClaudeConfigurationTransactionTests: XCTestCase {
         }
     }
 
+    func testScopedStartupDefaultOnlyChangesRootModelAndKeepsRollback() async throws {
+        let service = AgentConfigurationService(homeDirectory: home, environment: [:])
+        let original: [String: Any] = [
+            "model": "old-default",
+            "env": ["ANTHROPIC_MODEL": "external-override", "ANTHROPIC_DEFAULT_OPUS_MODEL": "untouched-role",
+                    "CLAUDE_CODE_MAX_CONTEXT_TOKENS": 199999, "CLAUDE_CODE_SUBAGENT_MODEL": "untouched-child"],
+            "modelPicker": ["replaceBuiltInOptions": true, "options": [["model": "retired-model"]]],
+            "modelSettings": ["untouched-role": ["effort": "low"]]
+        ]
+        try write(original, to: defaultFile)
+        let bytes = try Data(contentsOf: defaultFile)
+        var config = configuration()
+        config.claudeDefaultModel = "live-two"
+        config.claudeDefaultModel1M = true
+        config.claudeWrites = [.startupDefault]
+
+        // 两阶段模式下启动默认仍然只写 JSON，不能隐式移除已有 Shell 强制值。
+        let result = try await generate(service, configuration: config, storage: .both)
+        XCTAssertTrue(result.success, result.error ?? "")
+        guard case .preserve? = result.claudeShellAction else {
+            return XCTFail("启动默认写入不能替换现有 Shell 管理段")
+        }
+        var expected = original
+        expected["model"] = "live-two[1m]"
+        XCTAssertEqual(try read(defaultFile) as NSDictionary, expected as NSDictionary)
+        try await service.rollbackClaudeConfiguration(XCTUnwrap(result.claudeRollback))
+        XCTAssertEqual(try Data(contentsOf: defaultFile), bytes)
+    }
+
+    func testScopedNoEditsDoesNotRewriteDiskOrScheduleShell() async throws {
+        let service = AgentConfigurationService(homeDirectory: home, environment: [:])
+        let bytes = Data(#"{ "modelPicker": { "options": [{"model":"retired-model"}] } }"#.utf8)
+        try writeData(bytes, to: defaultFile)
+        var config = configuration()
+        config.claudeWrites = []
+        let result = try await generate(service, configuration: config, storage: .both)
+        XCTAssertTrue(result.success, result.error ?? "")
+        XCTAssertNil(result.claudeRollback)
+        XCTAssertNil(result.backupPath)
+        guard case .preserve? = result.claudeShellAction else {
+            return XCTFail("无编辑不应排程 Shell 操作")
+        }
+        XCTAssertEqual(try Data(contentsOf: defaultFile), bytes)
+    }
+
+    func testScopedContextRoundTripsAndPreviewDoesNotExposeCredentials() async throws {
+        let service = AgentConfigurationService(homeDirectory: home, environment: [:])
+        let original: [String: Any] = ["model": "old-default", "env": [
+            "ANTHROPIC_BASE_URL": "https://fixture-tunnel.invalid/deployment",
+            "ANTHROPIC_MODEL": "override", "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "200000",
+            "UNRELATED_SECRET": "private-existing-value"
+        ]]
+        try write(original, to: defaultFile)
+        let before = try Data(contentsOf: defaultFile)
+        var config = configuration()
+        config.claudeWrites = [.connection, .contextWindow]
+        config.claudeGatewayAPIKey = "fixture-x-api-key"
+        config.claudeMaxContextTokens = 333_123
+        // 手动有效存储仍为 JSON；这里只审阅选定字段，不输出原文件或可执行的凭据 Shell 脚本。
+        let preview = try await service.generateConfiguration(agent: .claudeCode, config: config, mode: .manual,
+            storageOption: .both, detectionService: AgentDetectionService(), availableModels: models)
+        XCTAssertTrue(preview.success, preview.error ?? "")
+        let output = try XCTUnwrap(preview.rawConfigs.first)
+        XCTAssertEqual(output.format, .review)
+        XCTAssertEqual(output.targetPath, defaultFile.path)
+        let review = output.content
+        let changes = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(review.utf8)) as? [String: Any])
+        XCTAssertEqual((changes["set"] as? [String: String])?["/env/CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "333123")
+        XCTAssertEqual(changes["enterCredentials"] as? [String], ["/env/ANTHROPIC_API_KEY", "/env/ANTHROPIC_AUTH_TOKEN"])
+        XCTAssertFalse(review.contains("fixture-only-secret"))
+        XCTAssertFalse(review.contains("fixture-x-api-key"))
+        XCTAssertFalse(review.contains("private-existing-value"))
+        XCTAssertNil(preview.shellConfig)
+        XCTAssertEqual(try Data(contentsOf: defaultFile), before)
+
+        let result = try await generate(service, configuration: config)
+        XCTAssertTrue(result.success, result.error ?? "")
+        let saved = await service.readConfiguration(agent: .claudeCode)
+        XCTAssertEqual(saved?.claudeMaxContextTokens, 333_123)
+        XCTAssertEqual(saved?.claudeStartupModel, "old-default")
+        XCTAssertTrue(saved?.claudeHasForcedModel == true)
+        config.claudeWrites = [.contextWindow]
+        config.claudeMaxContextTokens = nil
+        let removal = try await service.generateConfiguration(agent: .claudeCode, config: config, mode: .manual,
+            storageOption: .shellOnly, detectionService: AgentDetectionService(), availableModels: models)
+        let removalOutput = try XCTUnwrap(removal.rawConfigs.first?.content)
+        let removalChanges = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(removalOutput.utf8)) as? [String: Any])
+        XCTAssertEqual(removalChanges["remove"] as? [String], ["/env/CLAUDE_CODE_MAX_CONTEXT_TOKENS"])
+        XCTAssertNil(removalChanges["set"])
+        let automatic = try await generate(service, configuration: config)
+        XCTAssertTrue(automatic.success, automatic.error ?? "")
+        let automaticReadback = await service.readConfiguration(agent: .claudeCode)
+        XCTAssertNil(automaticReadback?.claudeMaxContextTokens)
+        let env = try XCTUnwrap(read(defaultFile)["env"] as? [String: String])
+        XCTAssertEqual(env["ANTHROPIC_API_KEY"], "fixture-x-api-key")
+        XCTAssertEqual(env["UNRELATED_SECRET"], "private-existing-value")
+    }
+
+    func testScopedShellStorageRejectsPartialExportsWithoutWritingJSON() async throws {
+        let service = AgentConfigurationService(homeDirectory: home, environment: [:])
+        let before = Data(#"{"model":"previous","env":{"KEEP":"unchanged"}}"#.utf8)
+        try writeData(before, to: defaultFile)
+        var config = configuration()
+        for (writes, options) in [(Set([ClaudeConfigurationWrite.contextWindow]), [ConfigStorageOption.shellOnly, .both]),
+                                  (Set([ClaudeConfigurationWrite.startupDefault]), [.shellOnly])] {
+            config.claudeWrites = writes
+            for option in options {
+                let policy = ClaudeConfigurationOperation(mode: .automatic, storage: option)
+                let key = try XCTUnwrap(policy.scopedStorageErrorKey(for: writes))
+                let result = try await generate(service, configuration: config, storage: option)
+                XCTAssertFalse(result.success)
+                XCTAssertEqual(result.error, key.localizedStatic())
+                XCTAssertNil(result.claudeRollback)
+                XCTAssertEqual(try Data(contentsOf: defaultFile), before)
+            }
+        }
+    }
+
+    func testScopedMenuReviewOnlyExportsTheNewRowsAndSkipsDirectorySuffixes() async throws {
+        let service = AgentConfigurationService(homeDirectory: home, environment: [:])
+        let existing: [String: Any] = ["replaceBuiltInOptions": true,
+            "options": [["model": "retired[1m]", "label": "private-existing-label"]], "extension": "keep-on-disk"]
+        try write(["modelPicker": existing], to: defaultFile)
+        let before = try Data(contentsOf: defaultFile)
+        var config = configuration()
+        config.claudeWrites = [.menu]
+        config.claudeMenuBaseline = try AgentConfiguration.claudeMenuSnapshot(existing)
+        config.claudeModelPicker.mode = .append
+        let catalog = models + [.init(id: "live-one[1m]", name: "long-alias", provider: "fixture", isDefault: false)]
+        let result = try await service.generateConfiguration(agent: .claudeCode, config: config, mode: .manual,
+            storageOption: .jsonOnly, detectionService: AgentDetectionService(), availableModels: catalog)
+        XCTAssertTrue(result.success, result.error ?? "")
+        let output = try XCTUnwrap(result.rawConfigs.first?.content)
+        let review = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any])
+        let append = try XCTUnwrap(review["append"] as? [String: [[String: String]]])
+        XCTAssertEqual(append["/modelPicker/options"]?.compactMap { $0["model"] }, ["live-one", "live-two"])
+        XCTAssertNil(review["set"])
+        XCTAssertFalse(output.contains("private-existing-label"))
+        XCTAssertFalse(output.contains("keep-on-disk"))
+        XCTAssertEqual(try Data(contentsOf: defaultFile), before)
+    }
+
     func testRootOwnershipSurvivesNormalizedMenuSaveAndAccountChangeSynchronization() async throws {
         let service = AgentConfigurationService(homeDirectory: home, environment: [:])
         // 未知扩展可能在官方恢复之后单独留在命名空间中；再次应用必须保留它并补入当前管理字段。

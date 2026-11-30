@@ -12,6 +12,25 @@ nonisolated struct UsageRecord: Codable, Sendable, Equatable, Identifiable {
     let latencyMilliseconds: Double?
     let tokens: Tokens
     let context: CPAUsageContext?
+    /// 日期投影和去重沿用原毫秒时间，清除判定单独使用 CPA 上报的秒和纳秒。
+    private var preciseTimestampText: String?
+    typealias ExecutionStart = (seconds: Int64, nanoseconds: Int64)
+    var executionStart: ExecutionStart? { Self.executionStart(for: timestamp, preciseTimestampText: preciseTimestampText) }
+
+    static func executionStart(for timestamp: Date, preciseTimestampText: String? = nil) -> ExecutionStart? {
+        let epoch = timestamp.timeIntervalSince1970
+        guard let seconds = Int64(exactly: epoch.rounded(.down)) else { return nil }
+        if let preciseTimestampText, let separator = preciseTimestampText.firstIndex(of: ".") {
+            // 毫秒 Date 提供完整秒与时区换算，小数直接取协议原文，避免浮点舍入跨过清除点。
+            let digits = preciseTimestampText[preciseTimestampText.index(after: separator)...].prefix(while: \.isNumber)
+            return Int64(digits.padding(toLength: 9, withPad: "0", startingAt: 0)).map { (seconds, $0) }
+        }
+        let fraction = (epoch - Double(seconds)) * 1_000_000_000
+        // 毫秒输入经 Date 转换后可能偏离整数毫秒数十纳秒，只在浮点表示误差内吸附回原毫秒。
+        let millisecond = (fraction / 1_000_000).rounded() * 1_000_000
+        let nanoseconds = abs(fraction - millisecond) <= epoch.ulp * 1_000_000_000 ? millisecond : fraction
+        return (seconds, min(999_999_999, Int64(nanoseconds.rounded())))
+    }
 
     nonisolated struct Tokens: Codable, Sendable, Equatable {
         let input: Int
@@ -112,11 +131,15 @@ nonisolated struct UsageRecord: Codable, Sendable, Equatable, Identifiable {
                   // 不能再次拿含义更宽的 cached 总量参与计算。
                   tokens: c.contains(.context) ? tokens : tokens.normalized(provider: provider, executor: executor,
                     cacheComponents: (context?.cacheRead ?? 0) + (context?.cacheWrite ?? 0)), context: context)
+        // 仅保留已验证的 RFC 3339 小数时间文本，让脱敏编码往返后也使用同一个执行开始时间。
+        if raw.wholeMatch(of: /[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{4,9}(Z|[+-][0-9]{2}:[0-9]{2})/) != nil {
+            preciseTimestampText = raw
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        try c.encode(f.string(from: timestamp), forKey: .timestamp)
+        try c.encode(preciseTimestampText ?? f.string(from: timestamp), forKey: .timestamp)
         try c.encode(provider, forKey: .provider); try c.encode(model, forKey: .model)
         try c.encodeIfPresent(requestID, forKey: .requestID); try c.encode(failed, forKey: .failed)
         try c.encodeIfPresent(latencyMilliseconds, forKey: .latencyMilliseconds); try c.encode(tokens, forKey: .tokens)

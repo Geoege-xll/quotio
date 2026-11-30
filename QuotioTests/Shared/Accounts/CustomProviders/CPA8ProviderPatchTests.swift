@@ -5,6 +5,89 @@ import XCTest
 
 @MainActor
 final class CPA8ProviderPatchTests: XCTestCase {
+    func testSingleGroupObservationRequiresExactCatalogDelta() throws {
+        let id = UUID()
+        let yaml = """
+        api-keys:
+          openai-compatibility:
+            - name: "Managed (Quotio \(id.uuidString))"
+              keys: [{api-key: fixture}]
+              models: [{name: upstream, alias: published}]
+        """
+        let removal = Data(#"{"api-keys":{"openai-compatibility":[]}}"#.utf8)
+        let observation = try XCTUnwrap(CustomProviderService.shared.v8CatalogObservation(source: Data(yaml.utf8), patch: removal))
+        XCTAssertTrue(observation.matches(["published", "manual-glm"], beforeWrite: true))
+        XCTAssertFalse(observation.matches(["published", "manual-glm"], beforeWrite: false), "共享或迟到目录不足以确认移除")
+        XCTAssertTrue(observation.matches(["manual-glm"], beforeWrite: false))
+        XCTAssertFalse(observation.matches(["codex/published"], beforeWrite: true), "不替目录合成前缀")
+        let withPrefix = yaml + "\n      prefix: namespaced"
+        XCTAssertNil(CustomProviderService.shared.v8CatalogObservation(source: Data(withPrefix.utf8), patch: removal))
+        let withExternalName = yaml.replacingOccurrences(of: " (Quotio \(id.uuidString))", with: "")
+        XCTAssertNil(CustomProviderService.shared.v8CatalogObservation(source: Data(withExternalName.utf8), patch: removal))
+
+        // 官方 OpenAI Key 注册到 Responses 执行器，客户端仍以 CPA 返回的裸 ID 选择模型。
+        let before = Data("api-keys: {codex: []}".utf8)
+        let officialPatch = Data("""
+        {"api-keys":{"codex":[{"name":"Official (Quotio \(id.uuidString))",
+          "base-url":"https://api.openai.com/v1","keys":[{"api-key":"fixture"}],
+          "models":[{"name":"gpt-fixture","alias":"gpt-fixture"}]}]}}
+        """.utf8)
+        let official = try XCTUnwrap(CustomProviderService.shared.v8CatalogObservation(source: before, patch: officialPatch))
+        XCTAssertTrue(official.matches(["existing"], beforeWrite: true))
+        XCTAssertFalse(official.matches(["codex/gpt-fixture"], beforeWrite: false))
+        XCTAssertTrue(official.matches(["existing", "gpt-fixture"], beforeWrite: false))
+    }
+
+    func testExplicitClaudeProviderRemovalUsesAcceptedOwnershipAndPreservesSharedRegistrations() throws {
+        let domain = "CPA8ProviderPatchTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let service = CustomProviderService(defaults: defaults)
+        let provider = CustomProvider(name: "GLM fixture", type: .claudeCompatibility,
+                                      apiKeys: [CustomAPIKeyEntry(apiKey: "managed-fixture")])
+        XCTAssertTrue(service.addProvider(provider))
+        let before = Data("api-keys: {claude: []}".utf8)
+        let registration = Data("""
+        api-keys:
+          claude:
+            - name: GLM fixture (Quotio \(provider.id.uuidString))
+              prefix: team
+              keys: [{api-key: managed-fixture}]
+              models: [{name: upstream, alias: glm-fixture}]
+        """.utf8)
+        try service.stageV8ProviderSync(source: before, patch: registration, providers: [provider])
+        try service.finishV8ProviderSync(accepted: true)
+        XCTAssertTrue(service.deleteProvider(id: provider.id))
+
+        let removal = try XCTUnwrap(service.makeV8ProviderRemoval(source: registration, id: provider.id))
+        XCTAssertTrue(try groups(in: removal, family: "claude").isEmpty)
+        let observation = try XCTUnwrap(service.v8CatalogObservation(source: registration, patch: removal))
+        XCTAssertTrue(observation.matches(["glm-fixture", "team/glm-fixture", "other"], beforeWrite: true))
+        XCTAssertFalse(observation.matches(["team/glm-fixture", "other"], beforeWrite: false))
+        XCTAssertTrue(observation.matches(["other"], beforeWrite: false))
+
+        let mixed = String(decoding: registration, as: UTF8.self)
+            .replacingOccurrences(of: "keys: [{api-key: managed-fixture}]",
+                with: "keys: [{api-key: managed-fixture}, {api-key: manual-fixture, weight: 7}]") + """
+
+            - name: independent
+              keys: [{api-key: managed-fixture}]
+          gemini: [{name: unrelated, keys: [{api-key: unrelated-fixture}]}]
+        """
+        let partial = try XCTUnwrap(service.makeV8ProviderRemoval(source: Data(mixed.utf8), id: provider.id))
+        let result = try groups(in: partial, family: "claude")
+        XCTAssertEqual(result.compactMap { $0["name"] as? String }, ["GLM fixture", "independent"])
+        XCTAssertEqual(result.first?["prefix"] as? String, "team")
+        XCTAssertEqual((result.first?["keys"] as? [[String: Any]])?.first?["weight"] as? Int, 7)
+        XCTAssertEqual((result.last?["keys"] as? [[String: Any]])?.first?["api-key"] as? String, "managed-fixture")
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: partial) as? [String: Any])
+        XCTAssertEqual(Set(try XCTUnwrap(root["api-keys"] as? [String: Any]).keys), ["claude"])
+
+        XCTAssertNil(try service.makeV8ProviderRemoval(source: registration, id: UUID()))
+        let duplicate = mixed.replacingOccurrences(of: "name: independent", with: "name: Copy (Quotio \(provider.id.uuidString))")
+        XCTAssertThrowsError(try service.makeV8ProviderRemoval(source: Data(duplicate.utf8), id: provider.id))
+    }
+
     func testUnrelatedEditKeepsExternalWeightButExplicitRestoreUsesRevision() throws {
         var key = CustomAPIKeyEntry(apiKey: "weight-fixture", weight: 5)
         let oldRevision = UUID()

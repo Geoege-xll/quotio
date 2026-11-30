@@ -14,6 +14,7 @@ struct RoutingLiveRequestsView: View {
         _settings = State(initialValue: settings)
     }
     @State private var selectedEventID: String?
+    @FocusState private var focusedEventID: String?
     private let maxDisplayCount = 15
     private var requests: [CPAUsageEvent] { routing.displayedEvents }
     private var isLoading: Bool { routing.isLoading }
@@ -53,7 +54,7 @@ struct RoutingLiveRequestsView: View {
             // 手动刷新按钮
             Button {
                 Task {
-                    await routing.reload { now in try await store.queryRoutingSnapshot(now: now) }
+                    await routing.reload(store: store)
                     await routing.reloadConfiguration(client: isRunning ? viewModel.apiClient : nil)
                 }
             } label: {
@@ -65,6 +66,7 @@ struct RoutingLiveRequestsView: View {
                 }
             }
             .buttonStyle(.quotioMicroCapsule)
+            .accessibilityLabel("action.refresh".localized())
             .accessibilityIdentifier("routing.requests.refresh")
             .disabled(isLoading)
             .help("action.refresh".localized())
@@ -108,6 +110,13 @@ struct RoutingLiveRequestsView: View {
 
     private func requestRow(event: CPAUsageEvent) -> some View {
         let isSelected = selectedEventID == event.id
+        let model = CPARoutingPresentation.recordedModel(for: event)
+        let identity = RoutingUpstreamIdentityView(
+            provider: CPARoutingPresentation.upstreamProvider(for: event, providers: viewModel.configuredQuotaProviders),
+            accountName: CPARoutingPresentation.upstreamAccountName(for: event, accounts: viewModel.authFiles,
+                                                                  hidden: settings.hideSensitiveInfo)
+        )
+        let routeLabel = "\(model), \(identity.summary)"
 
         return VStack(alignment: .leading, spacing: 0) {
             Button {
@@ -119,7 +128,7 @@ struct RoutingLiveRequestsView: View {
                 // 实际上游和指标。保留同一个 Button，点击／键盘展开行为不受排版影响。
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 8) {
-                        Text(event.timestamp.formatted(date: .omitted, time: .standard))
+                        Text(CPARoutingPresentation.executionTime(event.timestamp, timeZone: routing.timeZone))
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .fixedSize()
@@ -133,7 +142,12 @@ struct RoutingLiveRequestsView: View {
                             .rotationEffect(.degrees(isSelected ? 90 : 0))
                     }
                     HStack(spacing: 10) {
-                        modelRoute(event: event)
+                        Text(verbatim: model)
+                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(model)
+                        identity.layoutPriority(1)
                         Spacer(minLength: 0)
                         // 数值指标保持完整，长模型和账号只在自身区域截断；完整内容
                         // 仍可通过展开明细及辅助功能读取，不通过缩小整行字号来挤空间。
@@ -146,11 +160,23 @@ struct RoutingLiveRequestsView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            // 保留原生 Button 的键盘激活。在行内提供焦点提示，视觉状态不依赖展开箭头或颜色。
+            .focused($focusedEventID, equals: event.id)
+            .overlay {
+                if focusedEventID == event.id {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(Color.accentColor, lineWidth: 2)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+            .accessibilityLabel(Text(verbatim: accessibilityExecutionSummary(event, routeLabel: routeLabel)))
+            .accessibilityValue((isSelected ? "a11y.disclosure.expanded" : "a11y.disclosure.collapsed").localized())
             .accessibilityIdentifier("routing.execution." + event.id)
 
             // 展开的详细信息
             if isSelected {
-                eventDetailBox(event: event)
+                eventDetailBox(event: event, providerName: identity.providerName, accountName: identity.accountName)
                     .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
@@ -166,30 +192,12 @@ struct RoutingLiveRequestsView: View {
 
     // MARK: - Row Subviews
 
-    /// 调用的模型与确认上游使用不同文字层次；账号名称复用已有身份解析和隐私
-    /// 遮罩，缺失证据仍显示未知，不按平台首个账号推测历史执行目标。
-    /// 上游品牌按模型 ID 特征校准，跨协议接入的第三方模型不再误标协议家族名。
-    private func modelRoute(event: CPAUsageEvent) -> some View {
-        let account = CPARoutingPresentation.accountName(for: event, files: viewModel.authFiles,
-                                                         hidden: settings.hideSensitiveInfo)
-        let upstreamBrand = ProviderDisplayName.eventProviderName(provider: event.provider, model: event.model)
-        return HStack(spacing: 5) {
-            Text(event.model)
-                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                .lineLimit(1)
-                // 模型与账号按同一布局优先级分配宽度，长模型不能吞掉整个上游区。
-            Image(systemName: "arrow.right")
-                .font(.system(size: 9, weight: .medium))
-                .foregroundStyle(.secondary)
-            Circle()
-                .fill(providerColor(for: upstreamBrand))
-                .frame(width: 5, height: 5)
-            Text(upstreamBrand + " / " + account)
-                .font(.system(size: 10.5))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-        }
-        .help(event.model + " → " + upstreamBrand + " / " + account)
+    private func accessibilityExecutionSummary(_ event: CPAUsageEvent, routeLabel: String) -> String {
+        // 完整读出被截断的字段，并与视觉展示共用隐私开关；不把摘要当成可验证的请求选择器。
+        [CPARoutingPresentation.executionTimeDetail(event.timestamp, timeZone: routing.timeZone),
+         CPARoutingPresentation.sourceName(for: event, hidden: settings.hideSensitiveInfo),
+         routeLabel,
+         CPARoutingPresentation.outcomeKey(event.outcome).localized()].joined(separator: ", ")
     }
 
     private func clientSourceBadge(event: CPAUsageEvent) -> some View {
@@ -262,7 +270,7 @@ struct RoutingLiveRequestsView: View {
         .help(explanation?.help ?? CPARoutingPresentation.outcomeKey(outcome).localized())
     }
 
-    private func eventDetailBox(event: CPAUsageEvent) -> some View {
+    private func eventDetailBox(event: CPAUsageEvent, providerName: String, accountName: String) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Divider().opacity(0.3)
 
@@ -276,13 +284,17 @@ struct RoutingLiveRequestsView: View {
                 }
             }
 
-            // 两行摘要可能截断长模型，在展开明细补充完整请求模型，键盘用户同样
-            // 能查看和复制；其余明细字段及隐私规则保留。
-            detailKV(label: "routing.detail.requestedModel".localized(), value: event.model)
-
-            // 明细展示确认账号、上游响应模型及摘要关联；原始追踪 ID 和 User-Agent 不进入界面。
-            detailKV(label: "routing.detail.account".localized(), value:
-                CPARoutingPresentation.accountName(for: event, files: viewModel.authFiles, hidden: settings.hideSensitiveInfo))
+            // 完整值可选择和复制；没有原始选择器证据时不把 alias 当成请求选择器。
+            detailKV(label: "routing.detail.startTime".localized(),
+                     value: CPARoutingPresentation.executionTimeDetail(event.timestamp, timeZone: routing.timeZone))
+            detailKV(label: "routing.detail.recordedModel".localized(),
+                     value: CPARoutingPresentation.recordedModel(for: event))
+            detailKV(label: "routing.provider.title".localized(), value: providerName)
+            detailKV(label: "routing.detail.executedAccount".localized(), value: accountName)
+            detailKV(label: "routing.detail.upstreamIdentity".localized(),
+                     value: CPARoutingPresentation.upstreamCredentialKey(for: event).localized())
+            detailKV(label: "routing.detail.executionFamily".localized(),
+                     value: CPARoutingPresentation.executionFamily(for: event))
             // 两行摘要只放状态和失败类型；展开后补原因、建议和证据来源。
             if let explanation = CPAUsageFailureExplanation.make(for: event) {
                 RoutingFailureDetailsView(explanation: explanation)
@@ -297,11 +309,6 @@ struct RoutingLiveRequestsView: View {
             }
             if let inbound = event.context.inboundID ?? event.context.traceID {
                 detailKV(label: "routing.detail.correlation".localized(), value: "#" + inbound.prefix(12))
-            }
-            if let alias = event.context.alias {
-                Text(String(format: "routing.requests.aliasMapped".localized(), alias, event.model))
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
             }
         }
         .padding(.horizontal, 12)
@@ -318,21 +325,6 @@ struct RoutingLiveRequestsView: View {
                 .font(.system(size: 10, design: .monospaced))
                 .foregroundStyle(.primary)
                 .textSelection(.enabled)
-        }
-    }
-
-    /// 接收校准后的品牌展示名；第三方品牌沿用与账号目录一致的品牌色。
-    private func providerColor(for brand: String) -> Color {
-        switch brand {
-        case "Anthropic", "Claude": return Color(hex: "D97706") ?? .orange
-        case "OpenAI", "Codex": return Color(hex: "10A37F") ?? .green
-        case "GLM": return Color(hex: "3B82F6") ?? .blue
-        case "DeepSeek": return Color(hex: "1E88E5") ?? .blue
-        case "Moonshot": return Color(hex: "6366F1") ?? .indigo
-        case "Qwen": return Color(hex: "7C3AED") ?? .purple
-        case "MiniMax": return Color(hex: "FF4D4F") ?? .red
-        case "Google", "Gemini", "Vertex AI": return Color.blue
-        default: return Color.purple
         }
     }
 

@@ -12,7 +12,24 @@ final class AgentConfigurationApplyInteractionTests: XCTestCase {
         private(set) var configuration: AgentConfiguration?
         func record(_ configuration: AgentConfiguration) { self.configuration = configuration }
     }
+    /// 在初读、预览与提交之间推进同一离线目录；失败不能伪装成合法的空目录。
+    private actor DirectoryFixture {
+        private var ids = ["live-one", "live-two"]
+        private var unavailable = false
+
+        func replace(with ids: [String], unavailable: Bool = false) {
+            self.ids = ids
+            self.unavailable = unavailable
+        }
+
+        func models() throws -> [AvailableModel] {
+            if unavailable { throw URLError(.notConnectedToInternet) }
+            return ids.map { AvailableModel(id: $0, name: $0, provider: "fixture", isDefault: false) }
+        }
+    }
+
     private struct Fixture {
+        let directory: DirectoryFixture
         let root: QuotaViewModel
         let setup: AgentSetupViewModel
         let service: AgentConfigurationService
@@ -38,11 +55,11 @@ final class AgentConfigurationApplyInteractionTests: XCTestCase {
         let manager = root.proxyManager, previousStatus = manager.proxyStatus, previousSession = manager.runtimeSessionID
         manager.setRuntimeStateForTesting(running: false, sessionID: UUID())
         let service = AgentConfigurationService(homeDirectory: home)
+        let directory = DirectoryFixture()
         let setup = AgentSetupViewModel(configurationService: service,
             shellManager: ShellProfileManager(profilePath: { _ in home.appendingPathComponent("profile").path }),
-            fetchModels: { _, _ in ["live-one", "live-two"].map {
-                AvailableModel(id: $0, name: $0, provider: "fixture", isDefault: false)
-            } }, configurationEndpoint: { "http://127.0.0.1:8317" }, detectAgentStatuses: { _ in
+            fetchModels: { _, _ in try await directory.models() },
+            configurationEndpoint: { "http://127.0.0.1:8317" }, detectAgentStatuses: { _ in
                 [AgentStatus(agent: .claudeCode, installed: true, configured: true, binaryPath: "/fixture/claude",
                     version: "2.1.292 (Claude Code)", installMethod: .homebrewCask(name: "claude-code"))]
             })
@@ -59,7 +76,7 @@ final class AgentConfigurationApplyInteractionTests: XCTestCase {
             defaults.removePersistentDomain(forName: suite)
             try? FileManager.default.removeItem(at: home)
         }
-        return Fixture(root: root, setup: setup, service: service, path: path, original: original)
+        return Fixture(directory: directory, root: root, setup: setup, service: service, path: path, original: original)
     }
 
     private func waitUntil(_ message: String, _ condition: () -> Bool) async throws {
@@ -89,14 +106,15 @@ final class AgentConfigurationApplyInteractionTests: XCTestCase {
         return request.results ?? []
     }
 
-    private func click(_ title: String, in view: NSView, trailingButton: Bool = true) throws {
+    private func click(_ title: String, in view: NSView, trailingButton: Bool = true,
+                       allowsTitleSuffix: Bool = false) throws {
         // 只发送本测试窗口内的鼠标事件，不移动系统指针；按实际绘制子矩形命中按钮。
         // 严格排除 Configured／已配置，防止状态标签被误当成 Configure／配置按钮。
         let texts = try observations(view)
         for observation in texts {
             guard let candidate = observation.topCandidates(1).first,
                   let range = candidate.string.range(of: title, options: .caseInsensitive) else { continue }
-            if range.lowerBound != candidate.string.startIndex {
+            if !allowsTitleSuffix && range.lowerBound != candidate.string.startIndex {
                 let before = candidate.string[candidate.string.index(before: range.lowerBound)]
                 if before.isLetter || before.isNumber {
                     // 若目标为纯中文词汇（如“配置”），前置的 ASCII 字符（如 C/O）系 OCR 误识紧随的图标，不排除真实配置按钮。
@@ -193,48 +211,269 @@ final class AgentConfigurationApplyInteractionTests: XCTestCase {
         let externalRetry = await f.setup.loadModels(forceRefresh: true, sessionID: session)
         XCTAssertFalse(externalRetry)
         XCTAssertEqual(f.setup.currentConfiguration?.apiKey, "")
-        // 用户明确改回当前 CPA 后，原重试补 key 能力仍可用。
-        f.setup.currentConfiguration?.proxyURL = "http://127.0.0.1:8317/v1"
-        let cpaRetry = await f.setup.loadModels(forceRefresh: true, sessionID: session)
-        XCTAssertTrue(cpaRetry)
-        XCTAssertEqual(f.setup.currentConfiguration?.apiKey, "fixture-client-key")
+        // 地址与凭据属于同一个明确的连接意图；即使切回本机，也不因刷新悄悄填入另外的凭据。
+        f.setup.updateClaudeGatewayURL("http://127.0.0.1:8317/v1")
+        let keylessRetry = await f.setup.loadModels(forceRefresh: true, sessionID: session)
+        XCTAssertFalse(keylessRetry, "夹具的 CPA 未运行，不能把缺密钥误报为已验证")
+        XCTAssertEqual(f.setup.currentConfiguration?.apiKey, "")
+        f.setup.updateClaudeGatewayAPIKey("explicit-gateway-key")
+        let authenticated = await f.setup.loadModels(forceRefresh: true, sessionID: session)
+        XCTAssertTrue(authenticated)
+        XCTAssertTrue(f.setup.hasVerifiedClaudeGateway)
+        f.setup.updateClaudeGatewayAPIKey("changed-gateway-key")
+        XCTAssertFalse(f.setup.hasVerifiedClaudeGateway, "改变 x-api-key 必须撤销旧目录证据")
     }
 
-    /// 使用完整生产配置页，预览必须在高级区仍收起时可独立展开；只读操作不得写入真实或临时配置。
-    func testModelMenuPreviewIsIndependentWhileAdvancedRemainsCollapsed() async throws {
+    /// 打开生产选择器后，直接向其窗口输入字符；验证焦点确实给到搜索栏，而非凭修饰器推断。
+    func testNativeDefaultModelPopoverAutofocusesSearchField() async throws {
+        let model = AvailableModel(id: "fixture-active", name: "fixture-active", provider: "fixture", isDefault: false)
+        let window = NSWindow(contentRect: NSRect(x: 180, y: 160, width: 620, height: 440),
+            styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let host = NSHostingView(rootView: AgentDefaultModelPicker(agent: .claudeCode,
+            selectedModel: .constant(model.id), availableModels: [model], isFetchingModels: false, onRefresh: {},
+            showsHeader: false, isCompact: true).frame(width: 500).frame(maxWidth: .infinity, maxHeight: .infinity))
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        try await Task.sleep(for: .milliseconds(100))
+        let point = host.convert(NSPoint(x: host.bounds.midX, y: host.bounds.midY), to: nil)
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            window.sendEvent(try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                timestamp: 1, windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)))
+        }
+        var editor: NSTextView?
+        for _ in 0..<50 {
+            editor = ([window] + (window.childWindows ?? [])).compactMap { $0.firstResponder as? NSTextView }
+                .first { $0.isFieldEditor }
+            if editor != nil { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let fieldEditor = try XCTUnwrap(editor, "目录弹出后应已聚焦搜索框")
+        let popup = try XCTUnwrap(fieldEditor.window)
+        popup.sendEvent(try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+            timestamp: 1, windowNumber: popup.windowNumber, context: nil,
+            characters: "z", charactersIgnoringModifiers: "z", isARepeat: false, keyCode: 6)))
+        XCTAssertEqual(fieldEditor.string, "z")
+    }
+
+    /// 默认保留，明确追加才审阅；目录改变输出时暂停，再确认后只写菜单并保留原始扩展。
+    func testScopedMenuRetainsDraftAndRawRowsWhenDirectoryChanges() async throws {
+        let f = try fixture()
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: f.original) as? [String: Any])
+        let originalRow: [String: Any] = ["model": "historic", "label": "Kept", "future": ["enabled": true]]
+        object["modelPicker"] = ["options": [originalRow], "replaceBuiltInOptions": true, "future": ["order": 2]]
+        let before = try JSONSerialization.data(withJSONObject: object)
+        try before.write(to: f.path)
+        let session = f.setup.startConfiguration(for: .claudeCode, apiKey: "fixture-client-key")
+        try await waitUntil("离线回填应完成") { !f.setup.isLoadingConfiguration && !f.setup.isFetchingModels }
+        XCTAssertEqual(f.setup.currentConfiguration?.claudeWrites, [])
+        f.setup.updateClaudePickerMode(.append)
+        let preview = await f.setup.generatePreviewConfig(sessionID: session)
+        XCTAssertTrue(try XCTUnwrap(preview?.rawConfigs.first?.content).contains("live-two"))
+        XCTAssertEqual(try Data(contentsOf: f.path), before)
+
+        await f.directory.replace(with: ["live-one", "live-three"])
+        await f.setup.applyConfiguration(sessionID: session)
+        XCTAssertEqual(f.setup.errorMessage, "agents.claude.scoped.menuChanged".localized())
+        XCTAssertEqual(f.setup.currentConfiguration?.claudeWrites, [.menu])
+        XCTAssertEqual(try Data(contentsOf: f.path), before)
+        f.setup.updateClaudePickerMode(.append)
+        await f.setup.applyConfiguration(sessionID: session)
+        XCTAssertTrue(f.setup.configResult?.success == true)
+        let saved = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: f.path)) as? [String: Any])
+        let menu = try XCTUnwrap(saved["modelPicker"] as? [String: Any])
+        let rows = try XCTUnwrap(menu["options"] as? [[String: Any]])
+        XCTAssertEqual(rows.compactMap { $0["model"] as? String }, ["historic", "live-one", "live-three"])
+        XCTAssertEqual(rows.first.map { $0 as NSDictionary }, originalRow as NSDictionary)
+        XCTAssertEqual(menu["future"] as? [String: Int], ["order": 2])
+        XCTAssertEqual(menu["replaceBuiltInOptions"] as? Bool, true, "追加不改变现有内置项可见性")
+        XCTAssertEqual(saved["model"] as? String, object["model"] as? String)
+    }
+
+    func testFirstCPAConnectionAppliesOnceAndKeepsExistingAppendMenu() async throws {
+        let f = try fixture()
+        let before = Data(#"{"model":"opus","unknown-root":true,"modelPicker":{"options":[{"model":"manual-id","future":true}],"replaceBuiltInOptions":false}}"#.utf8)
+        try before.write(to: f.path)
+        let session = f.setup.startConfiguration(for: .claudeCode, apiKey: "fixture-client-key")
+        try await waitUntil("初始读取不得写入目录") { !f.setup.isLoadingConfiguration && !f.setup.isFetchingModels }
+        XCTAssertEqual(f.setup.currentConfiguration?.claudeModelPicker.mode, .append)
+        XCTAssertEqual(try Data(contentsOf: f.path), before)
+        f.setup.updateConfigurationSetup(.proxy)
+
+        await f.directory.replace(with: ["live-one", "gemini-new"])
+        let loaded = await f.setup.loadModels(forceRefresh: true, sessionID: session)
+        XCTAssertTrue(loaded)
+        XCTAssertTrue(f.setup.currentModelCandidates.contains { $0.id == "gemini-new" })
+        XCTAssertEqual(try Data(contentsOf: f.path), before)
+
+        // 目录变化后首次点击应用仍直接保存连接，已有追加条目和原生菜单开关保持原值。
+        await f.setup.applyConfiguration(sessionID: session)
+        XCTAssertTrue(f.setup.configResult?.success == true, f.setup.configResult?.error ?? "应直接保存连接")
+        let disk = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: f.path)) as? [String: Any])
+        let original = try XCTUnwrap(JSONSerialization.jsonObject(with: before) as? [String: Any])
+        XCTAssertEqual(disk["modelPicker"] as? NSDictionary, original["modelPicker"] as? NSDictionary)
+        XCTAssertEqual(disk["model"] as? String, "opus")
+        XCTAssertEqual(disk["unknown-root"] as? Bool, true)
+        XCTAssertEqual((disk["env"] as? [String: Any])?["ANTHROPIC_AUTH_TOKEN"] as? String, "fixture-client-key")
+    }
+
+    func testCPARefreshOffersNewModelAndOnlyEnrichesExactRegisteredIDs() async throws {
+        let f = try fixture()
+        let standard = f.directory
+        let setup = AgentSetupViewModel(configurationService: f.service,
+            fetchModels: { _, _ in try await standard.models() },
+            fetchClaudeModelSelection: { _, _, _ in
+                let shared = AvailableModel(id: "live-one", name: "Other label", provider: "fixture", isDefault: false,
+                                            contextWindow: 400_000)
+                let unlisted = AvailableModel(id: "claude-only", name: "Claude only", provider: "fixture", isDefault: false,
+                                              contextWindow: 1_000_000)
+                return .init(catalog: [shared, unlisted], candidates: [shared, unlisted])
+            }, configurationEndpoint: { "http://127.0.0.1:8317" })
+        let session = setup.startConfiguration(for: .claudeCode, apiKey: "fixture-client-key")
+        try await waitUntil("应使用 CPA 普通目录回填配置页") { setup.currentModelCatalogRevision != nil }
+        XCTAssertEqual(Set(setup.currentModelCandidates.map(\.id)), ["live-one", "live-two"])
+        XCTAssertEqual(setup.currentModelCandidates.first { $0.id == "live-one" }?.contextWindow, 400_000)
+        XCTAssertEqual(setup.currentModelCandidates.first { $0.id == "live-one" }?.name, "live-one")
+        let draft = setup.currentConfiguration
+
+        await standard.replace(with: ["live-one", "gpt-official"])
+        let reload = try XCTUnwrap(setup.invalidateModelsForAccountChange(serviceBaseURLs: ["http://127.0.0.1:8317"]))
+        await setup.reloadModelsAfterAccountChange(reload)
+        XCTAssertEqual(Set(setup.currentModelCandidates.map(\.id)), ["live-one", "gpt-official"])
+        XCTAssertNil(setup.currentModelCandidates.first { $0.id == "gpt-official" }?.contextWindow)
+        XCTAssertEqual(setup.currentConfiguration, draft, "同步只更新候选，不能更新角色或终端 Picker")
+        XCTAssertEqual(try Data(contentsOf: f.path), f.original)
+        setup.dismissConfiguration(sessionID: session)
+    }
+
+    /// 同一个已验证选择：目录失败不能判为缺失，确认缺失不写入，其他 ID 的变化不影响保存。
+    func testScopedStartupDistinguishesUnavailableRemovedAndUnrelatedChanges() async throws {
         let f = try fixture()
         let session = f.setup.startConfiguration(for: .claudeCode, apiKey: "fixture-client-key")
         try await waitUntil("离线回填应完成") { !f.setup.isLoadingConfiguration && !f.setup.isFetchingModels }
-        let window = NSWindow(contentRect: NSRect(x: 120, y: 100, width: 720, height: 780),
+        f.setup.updateDefaultModel("live-two")
+        await f.directory.replace(with: [], unavailable: true)
+        await f.setup.applyConfiguration(sessionID: session)
+        XCTAssertEqual(f.setup.errorMessage, "agents.claude.scoped.gatewayUnverified".localized())
+        XCTAssertEqual(try Data(contentsOf: f.path), f.original)
+        await f.directory.replace(with: ["live-one"])
+        await f.setup.applyConfiguration(sessionID: session)
+        XCTAssertEqual(f.setup.errorMessage, "agents.claude.scoped.selectionMissing".localized())
+        XCTAssertEqual(f.setup.currentConfiguration?.claudeDefaultModelSelector, "live-two")
+        XCTAssertEqual(try Data(contentsOf: f.path), f.original)
+        await f.directory.replace(with: ["live-three", "live-two"])
+        await f.setup.applyConfiguration(sessionID: session)
+        XCTAssertTrue(f.setup.configResult?.success == true)
+        let saved = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: f.path)) as? [String: Any])
+        let original = try XCTUnwrap(JSONSerialization.jsonObject(with: f.original) as? [String: Any])
+        XCTAssertEqual(saved["model"] as? String, "live-two")
+        XCTAssertEqual(saved["env"] as? NSDictionary, original["env"] as? NSDictionary)
+    }
+
+    func testFreshCPASetupWritesOnlyAfterClickingApply() async throws {
+        let f = try fixture()
+        try FileManager.default.removeItem(at: f.path)
+        let session = f.setup.startConfiguration(for: .claudeCode, apiKey: "fixture-client-key")
+        let host = NSHostingView(rootView: AgentConfigSheet(viewModel: f.setup, agent: .claudeCode,
+            configurationSessionID: session))
+        let window = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 720, height: 780),
             styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        let host = NSHostingView(rootView: AgentConfigSheet(viewModel: f.setup, agent: .claudeCode, configurationSessionID: session))
-        window.contentView = host; window.makeKeyAndOrderFront(nil)
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
         defer { window.close() }
-        try await Task.sleep(for: .milliseconds(150))
-        let before = try JSONEncoder().encode(XCTUnwrap(f.setup.currentConfiguration))
-        let diskBefore = try Data(contentsOf: f.path)
-        func scrollViews(_ view: NSView) -> [NSScrollView] {
-            (view as? NSScrollView).map { [$0] } ?? view.subviews.flatMap(scrollViews)
+        try await waitUntil("应先加载并验证新配置的 CPA 目录") { !f.setup.isLoadingConfiguration && f.setup.hasVerifiedClaudeGateway }
+        XCTAssertEqual(f.setup.selectedSetupMode, .proxy)
+        XCTAssertTrue(f.setup.currentConfiguration?.claudeWrites?.isEmpty == true)
+        XCTAssertNil(f.setup.configurationValidationMessage)
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: f.path.path), "打开与目录读取都不能创建文件")
+        try click("agents.apply".localized(), in: host)
+        try await waitUntil("首次应用应直接保存连接") { f.setup.configResult != nil || f.setup.errorMessage != nil }
+        XCTAssertTrue(f.setup.configResult?.success == true, f.setup.configResult?.error ?? "应用未完成")
+        let disk = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: f.path)) as? [String: Any])
+        XCTAssertNotNil(disk["env"])
+        XCTAssertNil(disk["modelPicker"], "浏览目录不能替用户创建终端 Picker")
+    }
+
+    func testNativeSheetOmitsGatewayCardAndModelRefreshDoesNotApplyDraft() async throws {
+        let f = try fixture()
+        let externalURL = "https://external.invalid/gateway"
+        let external = Data(String(decoding: f.original, as: UTF8.self)
+            .replacingOccurrences(of: "http://127.0.0.1:8317", with: externalURL)
+            .replacingOccurrences(of: #""ANTHROPIC_AUTH_TOKEN":"fixture-client-key""#,
+                                  with: #""ANTHROPIC_AUTH_TOKEN":"external-token","ANTHROPIC_API_KEY":"external-api-key""#).utf8)
+        try external.write(to: f.path)
+        let session = f.setup.startConfiguration(for: .claudeCode, apiKey: "fixture-client-key")
+        let host = NSHostingView(rootView: AgentConfigSheet(viewModel: f.setup, agent: .claudeCode,
+            configurationSessionID: session))
+        let window = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 720, height: 780),
+            styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        try await waitUntil("初次目录探测必须完成") { f.setup.hasVerifiedClaudeGateway && !f.setup.isFetchingModels }
+        XCTAssertEqual(f.setup.currentConfiguration?.proxyURL, externalURL + "/v1")
+        XCTAssertEqual(f.setup.currentConfiguration?.apiKey, "external-token")
+        XCTAssertEqual(f.setup.currentConfiguration?.claudeGatewayAPIKey, "external-api-key")
+        f.setup.updateDefaultModel("custom-draft")
+        XCTAssertNil(f.setup.configurationValidationMessage, "须存在可保存草稿才能确认刷新没有触发应用")
+
+        // 正常页沿用原布局。模拟已有的加载失败后，从原状态行重试目录，而不提交当前草稿。
+        await f.directory.replace(with: [], unavailable: true)
+        let loaded = await f.setup.loadModels(forceRefresh: true, sessionID: session)
+        XCTAssertFalse(loaded)
+        try await Task.sleep(for: .milliseconds(80))
+        let refreshTitle = "agents.models.refresh".localized()
+        let removedLabels = ["connection", "gatewayToken", "gatewayAPIKey", "verifyDirectory", "includeConnection"]
+            .map { ("agents.claude.scoped." + $0).localized() }
+        let rendered = try observations(host, modelWords: [refreshTitle] + removedLabels)
+            .compactMap { $0.topCandidates(1).first?.string }
+        XCTAssertTrue(rendered.contains { $0.localizedCaseInsensitiveContains(refreshTitle) })
+        for label in removedLabels {
+            XCTAssertFalse(rendered.contains { $0.localizedCaseInsensitiveContains(label) }, "不应绘制已移除的控件：\(label)")
         }
-        // 滚动完整配置页，保留原来的固定页脚。只对本窗口内容操作，不改变其他页面或系统鼠标。
-        let scroll = try XCTUnwrap(scrollViews(host).max { $0.frame.width < $1.frame.width })
-        let document = try XCTUnwrap(scroll.documentView)
-        scroll.contentView.scroll(to: NSPoint(x: 0, y: document.isFlipped
-            ? max(0, document.bounds.height - scroll.contentView.bounds.height) : 0))
-        scroll.reflectScrolledClipView(scroll.contentView)
-        try await Task.sleep(for: .milliseconds(100))
-        let text = try observations(host).compactMap { $0.topCandidates(1).first?.string }.joined(separator: " ")
-        XCTAssertTrue(text.localizedCaseInsensitiveContains("agents.claudePicker.preview".localized()), text)
-        XCTAssertFalse(text.localizedCaseInsensitiveContains("agents.claude.advanced.context.placeholder".localized()))
-        try click("agents.claudePicker.preview".localized(), in: host, trailingButton: false)
-        try await Task.sleep(for: .milliseconds(250))
-        let expanded = try observations(host).compactMap { $0.topCandidates(1).first?.string }.joined(separator: " ")
-        XCTAssertTrue(expanded.localizedCaseInsensitiveContains("Default"), expanded)
-        XCTAssertFalse(expanded.localizedCaseInsensitiveContains("agents.claude.advanced.context.placeholder".localized()))
-        XCTAssertEqual(try JSONSerialization.jsonObject(with: JSONEncoder().encode(XCTUnwrap(f.setup.currentConfiguration))) as? NSDictionary,
-                       try JSONSerialization.jsonObject(with: before) as? NSDictionary)
-        XCTAssertEqual(try Data(contentsOf: f.path), diskBefore)
+        func textFields(_ view: NSView) -> [NSTextField] {
+            ((view as? NSTextField).map { [$0] } ?? []) + view.subviews.flatMap(textFields)
+        }
+        XCTAssertFalse(textFields(host).contains { $0.isEditable && ($0 is NSSecureTextField || $0.stringValue.contains(externalURL)) })
+        await f.directory.replace(with: ["refreshed-model"])
+        try click(refreshTitle, in: host)
+        try await waitUntil("模型区按钮应刷新只读目录") { f.setup.currentModelCandidates.map(\.id) == ["refreshed-model"] }
+        XCTAssertEqual(f.setup.currentConfiguration?.claudeDefaultModelSelector, "custom-draft")
+        XCTAssertNil(f.setup.configResult)
+        XCTAssertEqual(try Data(contentsOf: f.path), external, "只读刷新不能提交草稿或改写独立地址和任一凭据")
+    }
+
+    func testScopedDirectoryContextIsReadOnlyAndOneMillionCanBeEnteredExplicitly() {
+        var config = AgentConfiguration(agent: .claudeCode, proxyURL: "https://fixture.invalid", apiKey: "fixture")
+        config.modelSlots = [.sonnet: "wire-id"]
+        config.claudeWrites = [.role(.sonnet)]
+        var report = AvailableModel(id: "wire-id", name: "Friendly title", provider: "fixture", isDefault: false)
+        report.contextWindow = 200_000
+        var otherID = AvailableModel(id: "WIRE-ID", name: "wire-id", provider: "fixture", isDefault: false)
+        otherID.contextWindow = 1_000_000
+        let suffixed = AvailableModel(id: "wire-id[1m]", name: "long alias", provider: "fixture", isDefault: false)
+        let catalog = [report, otherID, suffixed]
+        let policy = AgentModelCandidatePolicy(agent: .claudeCode, models: catalog, aliases: [], selectedModel: "wire-id",
+            allowsRoleSelection: false, usesExplicitClaudeContextEntry: true)
+        XCTAssertFalse(policy.modelIDs.contains("wire-id[1m]"))
+        XCTAssertTrue(policy.canAddCustomModel("wire-id[1m]"))
+        XCTAssertFalse(policy.canAddCustomModel("sonnet[1m]"))
+        XCTAssertEqual(ClaudeConfigurationPlan.gatewayContextReport(for: "sonnet", configuration: config, catalog: catalog),
+            .reported(200_000))
+        XCTAssertEqual(ClaudeConfigurationPlan.gatewayContextReport(for: "missing", configuration: config, catalog: catalog),
+            .notListed)
+        var conflict = report
+        conflict.contextWindow = nil
+        XCTAssertEqual(ClaudeConfigurationPlan.gatewayContextReport(for: "sonnet", configuration: config, catalog: catalog + [conflict]),
+            .unknown)
+        report.contextWindow = 1_000_000
+        XCTAssertEqual(ClaudeConfigurationPlan(configuration: config, availableModels: [report]).configuration.claudeRequestModel(for: .sonnet),
+            "wire-id", "目录声明 1M 也不能替用户选择 [1m]")
     }
 
     /// 整份草稿是原弹窗预览任务的唯一输入；此前漏掉的 FORCE、上下文、压缩和逐槽 1M 均须刷新。
@@ -330,15 +569,11 @@ final class AgentConfigurationApplyInteractionTests: XCTestCase {
         func views(_ root: NSView) -> [NSView] { [root] + root.subviews.flatMap(views) }
         let nativeViews = views(host)
         let viewFrames = nativeViews.map { "\(type(of: $0)): \($0.convert($0.bounds, to: host))" }.joined(separator: " | ")
-        let snapshot = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-        host.cacheDisplay(in: host.bounds, to: snapshot)
-        let snapshotURL = FileManager.default.temporaryDirectory.appendingPathComponent("claude-force-expanded-\(UUID().uuidString).png")
-        try XCTUnwrap(snapshot.representation(using: .png, properties: [:])).write(to: snapshotURL)
         // 原生 small switch 紧跟文字，宽度不占满整行。必须找到其真正子控件，
-        // 不把 AX 缺失或自绘实现悄悄回退为猜测文字左右坐标；失败时保留截图和完整 frame 诊断。
+        // 不把 AX 缺失或自绘实现悄悄回退为猜测文字左右坐标；失败时返回布局 frame，不落盘截图。
         let targetView = nativeViews.first { $0 is NSSwitch }
             ?? nativeViews.first { ($0 as? NSButton)?.title == forceTitle }
-        let nativeToggle = try XCTUnwrap(targetView, "缺少真实开关，视图：\(viewFrames)，截图：\(snapshotURL.path)")
+        let nativeToggle = try XCTUnwrap(targetView, "缺少真实开关，视图：\(viewFrames)")
         let target = nativeToggle.convert(NSPoint(x: nativeToggle.bounds.midX, y: nativeToggle.bounds.midY), to: host)
         let point = host.convert(target, to: nil)
         for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
@@ -347,12 +582,9 @@ final class AgentConfigurationApplyInteractionTests: XCTestCase {
         }
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertEqual(f.setup.currentConfiguration?.claudeSubagentModelForce, "",
-            "实际点击 \(target)，视图：\(viewFrames)，截图：\(snapshotURL.path)")
+            "实际点击 \(target)，视图：\(viewFrames)")
         XCTAssertNil(f.setup.currentConfiguration?.claudeSubagentModel)
         XCTAssertEqual(changes, 1)
-        if f.setup.currentConfiguration?.claudeSubagentModelForce == "", changes == 1 {
-            try? FileManager.default.removeItem(at: snapshotURL)
-        }
     }
 
     /// 显式角色覆盖与角色自身开关独立；实际目标说明必须包含覆盖，不只在标题中显示“1M”。

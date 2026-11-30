@@ -25,6 +25,56 @@ nonisolated final class CPAUsageEventStore {
 
     init(url: URL) { sql = AnalyticsDatabase(url: url) }
 
+    private static let resetSchema = """
+        CREATE TABLE IF NOT EXISTS cpa_usage_reset (
+            id INTEGER PRIMARY KEY CHECK(id=1), cleared_seconds INTEGER NOT NULL,
+            cleared_nanoseconds INTEGER NOT NULL CHECK(cleared_nanoseconds BETWEEN 0 AND 999999999))
+        """
+
+    /// 存储维护在删除事务的最后记录新起点，即使账本从未初始化也要保存。
+    /// 独立于采集元数据，空队列心跳、重启和后续读取都不会覆盖此边界。
+    static func recordClear(in database: AnalyticsDatabase, at instant: UsageRecord.ExecutionStart? = nil) throws {
+        try prepareResetSchema(in: database)
+        let cutoff: UsageRecord.ExecutionStart
+        if let instant {
+            cutoff = instant
+        } else {
+            // 与本机 CPA 的墙钟使用同一绝对时间基准，直接取得纳秒，避免 Date 和 SQLite REAL 丢失精度。
+            var now = timespec()
+            guard clock_gettime(CLOCK_REALTIME, &now) == 0 else { throw StoreError.unavailable }
+            cutoff = (Int64(now.tv_sec), Int64(now.tv_nsec))
+        }
+        try writeReset(cutoff, in: database)
+    }
+
+    /// 由账本初始化或清除事务持有写锁。只迁移独立的边界行，旧表为空时不创建清除起点。
+    private static func prepareResetSchema(in database: AnalyticsDatabase) throws {
+        let legacy = try database.scalarInt("SELECT 1 FROM pragma_table_info('cpa_usage_reset') WHERE name='cleared_at'") != nil
+        guard legacy else {
+            try database.execute(resetSchema)
+            return
+        }
+        let cutoff = try database.query("SELECT cleared_at FROM cpa_usage_reset WHERE id=1") { row in
+            let type = sqlite3_column_type(row, 0)
+            guard type == SQLITE_FLOAT || type == SQLITE_INTEGER,
+                  let instant = UsageRecord.executionStart(for: Date(timeIntervalSince1970: sqlite3_column_double(row, 0))) else {
+                throw StoreError.malformedRecord
+            }
+            return instant
+        }.first
+        try database.execute("DROP TABLE cpa_usage_reset")
+        try database.execute(resetSchema)
+        if let cutoff { try writeReset(cutoff, in: database) }
+    }
+
+    private static func writeReset(_ cutoff: UsageRecord.ExecutionStart, in database: AnalyticsDatabase) throws {
+        try database.execute("""
+            INSERT INTO cpa_usage_reset(id,cleared_seconds,cleared_nanoseconds) VALUES(1,?,?)
+            ON CONFLICT(id) DO UPDATE SET cleared_seconds=excluded.cleared_seconds,
+                                         cleared_nanoseconds=excluded.cleared_nanoseconds
+            """, [.integer(cutoff.seconds), .integer(cutoff.nanoseconds)])
+    }
+
     private func openDatabase() throws {
         guard !schemaReady else { return }
         database = try sql.connection()
@@ -46,6 +96,7 @@ nonisolated final class CPAUsageEventStore {
             try execute("CREATE INDEX IF NOT EXISTS cpa_events_key ON cpa_events(key_id, ts)")
             try execute("CREATE INDEX IF NOT EXISTS cpa_events_ledger_day ON cpa_events(provider, model, ledger_day)")
             try execute("CREATE TABLE IF NOT EXISTS cpa_metadata (key TEXT PRIMARY KEY, value REAL NOT NULL)")
+            try Self.prepareResetSchema(in: sql)
             try execute("CREATE TABLE IF NOT EXISTS cpa_legacy_dedup_ids (id TEXT PRIMARY KEY)")
             try execute("""
                 CREATE TABLE IF NOT EXISTS cpa_model_prices (
@@ -65,24 +116,72 @@ nonisolated final class CPAUsageEventStore {
                     """)
             }
         }
+        try scrubLegacyKeyLabels()
         schemaReady = true
+    }
+
+    /// 仅逻辑清理活动表；保留未知 JSON 字段、现有行身份与计数，不改备份或宣称擦除磁盘历史。
+    private static func withoutLegacyKeyLabel(_ payload: String) -> String {
+        "CASE WHEN json_valid(CAST(\(payload) AS TEXT)) THEN "
+            + "CASE WHEN json_type(CAST(\(payload) AS TEXT),'$.context.apiKeyLabel') IS NOT NULL "
+            + "THEN CAST(json_remove(CAST(\(payload) AS TEXT),'$.context.apiKeyLabel') AS BLOB) "
+            + "ELSE \(payload) END ELSE \(payload) END"
+    }
+
+    private func scrubLegacyKeyLabels() throws {
+        let migration = "cpa-remove-key-fragments-v1"
+        guard try !sql.hasMigration(migration) else { return }
+        try sql.transaction {
+            guard try !sql.hasMigration(migration) else { return }
+            // 每次最多处理 256 行。更新和迁移标记在同一事务内，取消时完整回滚。
+            var lower: Int64?
+            while true {
+                try Task.checkCancellation()
+                let clause = lower == nil ? "" : "WHERE rowid > ?"
+                let rows = try sql.query("SELECT rowid FROM cpa_events \(clause) ORDER BY rowid LIMIT 256",
+                                         lower.map { [.integer($0)] } ?? []) { sqlite3_column_int64($0, 0) }
+                guard let first = rows.first, let last = rows.last else { break }
+                let clean = Self.withoutLegacyKeyLabel("payload")
+                try execute("""
+                    UPDATE cpa_events SET key_label=NULL, payload=\(clean)
+                    WHERE rowid BETWEEN ? AND ? AND (key_label IS NOT NULL OR payload != (\(clean)))
+                    """, [.integer(Int(first)), .integer(Int(last))])
+                lower = last
+            }
+            try sql.markMigration(migration)
+        }
     }
 
     /// 事件、日桶和采集水位在同一事务内提交，失败时全部回滚；没有 JSON 待同步区。
     /// 返回本批实际变化的日桶，调用方只替换这些行，空心跳不重新加载全年汇总。
     @discardableResult
     func ingest(_ events: [CPAUsageEvent], collectedAt: Date, calendar: Calendar = .current) throws -> [UsageBucket] {
+        // 既有调用者只持有投影事件，按原时间精度比较；CPA 消费者走保留协议精度的入口。
+        try ingest(executions: events.map { ($0, UsageRecord.executionStart(for: $0.timestamp)) },
+                   collectedAt: collectedAt, calendar: calendar)
+    }
+
+    func ingest(executions events: [(event: CPAUsageEvent, start: UsageRecord.ExecutionStart?)],
+                collectedAt: Date, calendar: Calendar = .current) throws -> [UsageBucket] {
         try openDatabase()
         // CPA 每两秒轮询一次，空心跳只需更新调用方的内存采集时间。
         // 首次及每分钟保留持久化检查点，避免共享 WAL 在空闲时仍持续写盘和同步。
         if events.isEmpty, let last = try metadataDate("last_collected"),
            collectedAt.timeIntervalSince(last) < 60 { return [] }
         return try sql.transaction {
+            // 在同一写锁内读取清除边界，避免另一连接已提交清除后，本批仍按旧边界写入。
+            // 只比较 CPA 执行开始时间，清除后才出队的旧执行也不能进入明细或日桶。
+            let clearedAt = try sql.query("SELECT cleared_seconds,cleared_nanoseconds FROM cpa_usage_reset WHERE id=1") {
+                (sqlite3_column_int64($0, 0), sqlite3_column_int64($0, 1))
+            }.first
             var changed = Set<String>()
             let statement = try prepare(Self.insertEventSQL)
             defer { sqlite3_finalize(statement) }
-            for event in events {
+            for (event, start) in events {
                 try Task.checkCancellation()
+                if let clearedAt {
+                    guard let start, start > clearedAt else { continue }
+                }
                 // 旧日账本的去重哈希没有对应明细时，仍需拒绝已经被历史基线覆盖的重放。
                 if try sql.scalarInt("SELECT 1 FROM cpa_legacy_dedup_ids WHERE id=?", [.text(event.id)]) != nil { continue }
                 sqlite3_reset(statement); sqlite3_clear_bindings(statement)
@@ -118,13 +217,13 @@ nonisolated final class CPAUsageEventStore {
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """
 
-    private func eventValues(_ event: CPAUsageEvent, day: Date?) throws -> [Value] {
+    private func eventValues(_ event: CPAUsageEvent, day: Date?, legacyPayload: Data? = nil) throws -> [Value] {
         let duration = event.generationMilliseconds
         return [
             .text(event.id), .number(event.timestamp.timeIntervalSince1970), .text(event.provider), .text(event.model),
             event.context.sourceID.map(Value.text) ?? .null,
             event.context.apiKeyID.map(Value.text) ?? .null,
-            event.context.apiKeyLabel.map(Value.text) ?? .null,
+            .null,
             .text(event.outcome.rawValue), .integer(event.tokens.input), .integer(event.tokens.output),
             .integer(event.tokens.reasoning), .integer(event.tokens.cached),
             event.context.cacheRead.map(Value.integer) ?? .null,
@@ -132,7 +231,7 @@ nonisolated final class CPAUsageEventStore {
             .integer(event.tokens.total), event.latency.map(Value.number) ?? .null,
             event.context.ttft.map(Value.number) ?? .null,
             duration.map { _ in Value.number(Double(event.tokens.output)) } ?? .null,
-            duration.map(Value.number) ?? .null, .blob(try JSONEncoder().encode(event)),
+            duration.map(Value.number) ?? .null, .blob(try legacyPayload ?? JSONEncoder().encode(event)),
             day.map { .number($0.timeIntervalSince1970) } ?? .null
         ]
     }
@@ -144,12 +243,21 @@ nonisolated final class CPAUsageEventStore {
         let migration = "cpa-unified-storage-v1"
         guard try !sql.hasMigration(migration) else { return }
         var legacy: UsageLedgerSnapshot?
+        var pendingPayloads: [[String: Any]] = []
         if let ledgerURL {
             try AnalyticsDatabase.validate(ledgerURL)
             if FileManager.default.fileExists(atPath: ledgerURL.path) {
-                let value = try JSONDecoder().decode(UsageLedgerSnapshot.self, from: Data(contentsOf: ledgerURL))
+                let bytes = try Data(contentsOf: ledgerURL)
+                let value = try JSONDecoder().decode(UsageLedgerSnapshot.self, from: bytes)
                 guard value.version == 1 else { throw UsageLedger.LedgerError.unsupportedVersion }
                 legacy = value
+                if let pending = value.pendingEvents, !pending.isEmpty {
+                    // 解码值用于校验并填充索引；原始对象仅移除旧密钥标签，保留未来版本的附加字段。
+                    guard let object = try JSONSerialization.jsonObject(with: bytes) as? [String: Any],
+                          let payloads = object["pendingEvents"] as? [[String: Any]],
+                          payloads.count == pending.count else { throw StoreError.malformedRecord }
+                    pendingPayloads = payloads
+                }
             }
         }
         try sql.transaction {
@@ -159,8 +267,14 @@ nonisolated final class CPAUsageEventStore {
             if let legacy {
                 // 待同步区里的 UUID 在旧 JSON 提交时已经固定，先按 ID 补齐事件再扣减历史。
                 // 不能先导入旧去重窗口，否则其中的哈希会阻止这批有效明细被恢复。
-                for event in legacy.pendingEvents ?? [] {
-                    try execute(Self.insertEventSQL, eventValues(event, day: event.ledgerDay))
+                for (event, rawPayload) in zip(legacy.pendingEvents ?? [], pendingPayloads) {
+                    var payload = rawPayload
+                    if var context = payload["context"] as? [String: Any] {
+                        context.removeValue(forKey: "apiKeyLabel")
+                        payload["context"] = context
+                    }
+                    let bytes = try JSONSerialization.data(withJSONObject: payload)
+                    try execute(Self.insertEventSQL, eventValues(event, day: event.ledgerDay, legacyPayload: bytes))
                 }
                 let history = try unindexedBuckets(legacy.buckets, calendar: calendar)
                 for bucket in history { try addBucket(bucket, table: "cpa_historical_buckets") }
@@ -326,9 +440,9 @@ nonisolated final class CPAUsageEventStore {
             let insertion = try prepare(Self.insertEventSQL)
             defer { sqlite3_finalize(insertion) }
             try rows("""
-                SELECT id,ts,provider,model,source_id,key_id,key_label,outcome,input_tokens,output_tokens,
+                SELECT id,ts,provider,model,source_id,key_id,NULL,outcome,input_tokens,output_tokens,
                        reasoning_tokens,cached_tokens,cache_read,cache_write,total_tokens,latency,ttft,
-                       generation_tokens,generation_ms,payload,\(day) FROM events
+                       generation_tokens,generation_ms,\(Self.withoutLegacyKeyLabel("payload")),\(day) FROM events
                 """) { row in
                     var values: [Value] = []
                     for column: Int32 in 0..<21 {
@@ -552,8 +666,7 @@ nonisolated final class CPAUsageEventStore {
     private func options(column: String, query: CPAUsageQuery) throws -> [CPAUsageOption] {
         // column 只来自上述四个静态调用点，用户选择值全部通过参数绑定，不能拼接为 SQL。
         let filter = filters(query, timeOnly: true)
-        let label = column == "key_id" ? ",MAX(key_label)" : ",NULL"
-        let statement = try prepare("SELECT " + column + label + " FROM cpa_events" + filter.sql + " GROUP BY " + column + " ORDER BY " + column + " COLLATE NOCASE")
+        let statement = try prepare("SELECT " + column + " FROM cpa_events" + filter.sql + " GROUP BY " + column + " ORDER BY " + column + " COLLATE NOCASE")
         defer { sqlite3_finalize(statement) }
         try bind(filter.values, to: statement)
         var values: [CPAUsageOption] = []
@@ -564,7 +677,7 @@ nonisolated final class CPAUsageEventStore {
             guard let value = text(statement, column: 0), !value.isEmpty else { continue }
             let title: String
             if column == "source_id" { title = "#" + value.prefix(12) }
-            else if column == "key_id" { title = (text(statement, column: 1) ?? "Key") + " · #" + value.prefix(8) }
+            else if column == "key_id" { title = CPAUsageContext.keyDisplayIdentifier(value) }
             else { title = value }
             values.append(CPAUsageOption(id: value, title: title))
         }
@@ -665,7 +778,7 @@ nonisolated final class CPAUsageEventStore {
             : ""
         let eventSource = "(SELECT * FROM cpa_events\(filter.sql)) e" + (priced ? Self.priceJoin : "")
         let grouping = group + (priced ? " COLLATE NOCASE" : "")
-        let statement = try prepare("SELECT \(group),\(provider),MAX(e.key_label),COUNT(*),COALESCE(SUM(e.total_tokens),0)"
+        let statement = try prepare("SELECT \(group),\(provider),COUNT(*),COALESCE(SUM(e.total_tokens),0)"
             + priceColumns + " FROM " + eventSource + " GROUP BY " + grouping
             + " ORDER BY " + order + " DESC," + group + " LIMIT ?")
         defer { sqlite3_finalize(statement) }
@@ -683,14 +796,14 @@ nonisolated final class CPAUsageEventStore {
             let title: String
             if raw.isEmpty { title = "" }
             else if dimension == .source { title = "#" + raw.prefix(12) }
-            else if dimension == .apiKey { title = (text(statement, column: 2) ?? "Key") + " · #" + raw.prefix(8) }
+            else if dimension == .apiKey { title = CPAUsageContext.keyDisplayIdentifier(raw) }
             else { title = raw }
             var row = CPAUsageCategory(key: key, title: title, provider: text(statement, column: 1) ?? "",
-                requests: Int(sqlite3_column_int64(statement, 3)), tokens: Int(sqlite3_column_int64(statement, 4)))
+                requests: Int(sqlite3_column_int64(statement, 2)), tokens: Int(sqlite3_column_int64(statement, 3)))
             if priced {
-                row.cost = costEstimate(statement, count: 5, amount: 6, requests: row.requests)
+                row.cost = costEstimate(statement, count: 4, amount: 5, requests: row.requests)
                 if rows.isEmpty {
-                    estimatedCost = costEstimate(statement, count: 7, amount: 8, requests: summary.metrics.requests)
+                    estimatedCost = costEstimate(statement, count: 6, amount: 7, requests: summary.metrics.requests)
                 }
             }
             rows.append(row)

@@ -53,6 +53,15 @@ final class CallAnalyticsReplicaTests: XCTestCase {
         XCTAssertEqual(value.skillCalls, 2)
     }
 
+    func testClearedBaselineDisplaysZeroBeforeSourcesAreRead() {
+        let fresh = CallAnalyticsReport(snapshot: .empty, lowerDay: nil, upperDay: nil, source: nil, kind: nil)
+        let cleared = CallAnalyticsReport(snapshot: .cleared, lowerDay: nil, upperDay: nil, source: nil, kind: nil)
+        XCTAssertFalse(fresh.canDisplayTotals, "尚未采集且没有清除记录时仍展示未知状态")
+        XCTAssertTrue(cleared.canDisplayTotals)
+        XCTAssertEqual(cleared.totalCalls, 0)
+        XCTAssertTrue(cleared.rankings.isEmpty)
+    }
+
     func testInventoryAllScopeMergesSameNameAndExcludesFailedSourceZeroConclusions() {
         let value = derived(entries: [entry("review", source: .codex, kind: .skill, server: nil, count: 2)],
             skills: [InstalledItem(source: .claude, name: "review"), InstalledItem(source: .codex, name: "review"),

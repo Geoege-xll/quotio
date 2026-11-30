@@ -64,7 +64,13 @@ final class StorageMaintenanceService {
             lastClearResult = try await store.clearStatistics(modules)
             committed = true
             snapshot = nil
-            try await invalidateAction(modules)
+            do {
+                try await invalidateAction(modules)
+            } catch {
+                // 统计页重载与存储概况是两条读取链。即使前者失败，也尝试展示已提交后的真实条数和大小。
+                snapshot = try? await store.inspect()
+                throw error
+            }
             snapshot = try await store.inspect()
             messageKey = "storage.data.cleared"
         } catch {

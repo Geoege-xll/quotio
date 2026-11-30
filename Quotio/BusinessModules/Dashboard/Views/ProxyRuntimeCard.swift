@@ -190,11 +190,16 @@ struct ProxyRuntimeCard: View {
 private struct ProxyPerformanceTelemetryView: View {
     let store: UsageStatisticsStore
     var isRunning: Bool = true
-    @State private var metrics: CPAUsageEventMetrics?
+    @State private var sample: (resetRevision: Int, metrics: CPAUsageEventMetrics?)?
     @Environment(\.colorScheme) private var colorScheme
+    private var metrics: CPAUsageEventMetrics? {
+        sample?.resetRevision == store.statisticsResetRevision ? sample?.metrics : nil
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let revision = store.statisticsRevision
+        let resetRevision = store.statisticsResetRevision
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: "gauge.with.dots.needle.bottom.50percent")
                     .font(.system(size: 11, weight: .medium))
@@ -224,8 +229,12 @@ private struct ProxyPerformanceTelemetryView: View {
             }
             .opacity(isRunning ? 1.0 : 0.6)
         }
-        .task(id: store.statisticsRevision) {
-            metrics = await store.queryRuntimeMetrics()
+        .task(id: revision) {
+            let metrics = await store.queryRuntimeMetrics()
+            // 清除后立即隐藏上一代指标；被取消的查询也不能用旧结果覆盖新一轮读数。
+            guard !Task.isCancelled, revision == store.statisticsRevision,
+                  resetRevision == store.statisticsResetRevision else { return }
+            sample = (resetRevision, metrics)
         }
     }
 

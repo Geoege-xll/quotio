@@ -222,6 +222,73 @@ final class ClaudeCLIRequestCompatibilityTests: XCTestCase {
         }
     }
 
+    /// 账号同步后重开隔离 CLI，核对已有追加项和内置角色都仍可见，且新目录只更新应用内候选。
+    @MainActor
+    func testReadOnlyTerminalPickerIsPreservedAfterCPARefreshAndApply() async throws {
+        guard FileManager.default.isExecutableFile(atPath: ClaudeInteractiveWorkflowSession.executable) else {
+            throw XCTSkip("未安装真实 Claude CLI")
+        }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ClaudeConfigurationWorkflow-" + UUID().uuidString)
+        let directory = root.appendingPathComponent(".claude"), file = directory.appendingPathComponent("settings.json")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let gateway = try ClaudeLoopbackGateway(acceptedModels: ["glm-quotio-first"], pickerOnly: true)
+        defer {
+            XCTAssertTrue(gateway.requests.isEmpty)
+            XCTAssertEqual(gateway.pickerRequestsDenied, 0)
+            gateway.stop()
+        }
+        let picker: [String: Any] = ["replaceBuiltInOptions": false,
+            "options": [["model": "manual-wire-model", "label": "Manual retained choice"]]]
+        let input: [String: Any] = ["model": "sonnet", "modelPicker": picker,
+            "env": ["ANTHROPIC_BASE_URL": gateway.url, "ANTHROPIC_AUTH_TOKEN": "fixture-only-key", "DISABLE_AUTOUPDATER": "1"]]
+        try JSONSerialization.data(withJSONObject: input).write(to: file)
+        func openMenu() throws -> String {
+            let session = try ClaudeInteractiveWorkflowSession(root: root, directory: directory,
+                                                               gatewayURL: gateway.url, pickerOnly: true)
+            defer { session.stop() }
+            let result = try session.openReadOnlyPicker(expecting: ["Select model", "Sonnet", "Manual retained choice"])
+            XCTAssertEqual(try Data(contentsOf: file), result.settingsBeforeCommand, "只浏览 /model 不保存选择")
+            return result.text
+        }
+        _ = try openMenu()
+        let initial = try Data(contentsOf: file)
+        let base = gateway.url
+        let detectionKeys = ["configured", "lastConfigured"].map { "agent.\(CLIAgent.claudeCode.rawValue)." + $0 }
+        let detectionValues = detectionKeys.map { UserDefaults.standard.object(forKey: $0) }
+        defer {
+            for (key, value) in zip(detectionKeys, detectionValues) { UserDefaults.standard.set(value, forKey: key) }
+        }
+        let setup = AgentSetupViewModel(configurationService: AgentConfigurationService(homeDirectory: root),
+            shellManager: ShellProfileManager(profilePath: { _ in root.appendingPathComponent("profile").path }),
+            fetchModelSelection: { url, key in
+                try await AgentModelCatalogService.fetchModelSelection(proxyURL: url, apiKey: key,
+                                                                       fetchCopilotModelIDs: { [] })
+            }, configurationEndpoint: { base }, detectAgentStatuses: { _ in [] })
+        let session = setup.startConfiguration(for: .claudeCode, apiKey: "fixture-only-key")
+        defer { setup.dismissConfiguration(sessionID: session) }
+        // 先等待原配置入口完成磁盘回填和目录读取，再模拟账号变更。
+        for _ in 0..<100 where setup.isLoadingConfiguration || setup.currentModelCatalogRevision == nil {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(setup.currentModelCandidates.map(\.id), ["glm-quotio-first"])
+        gateway.replaceAcceptedModels(["gemini-quotio-next"])
+        let reload = try XCTUnwrap(setup.invalidateModelsForAccountChange(serviceBaseURLs: [base]))
+        let refreshed = await setup.reloadModelsAfterAccountChange(reload)
+        XCTAssertTrue(refreshed)
+        XCTAssertEqual(setup.currentModelCandidates.map(\.id), ["gemini-quotio-next"])
+        XCTAssertEqual(try Data(contentsOf: file), initial, "目录同步不能写终端配置")
+
+        setup.updateModelSlot(.opus, model: "gemini-quotio-next")
+        await setup.applyConfiguration(sessionID: session)
+        XCTAssertTrue(setup.configResult?.success == true, setup.configResult?.error ?? "应用未完成")
+        let saved = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        XCTAssertEqual(saved["modelPicker"] as? NSDictionary, picker as NSDictionary)
+        XCTAssertEqual(saved["model"] as? String, "sonnet")
+        XCTAssertEqual((saved["env"] as? [String: String])?["ANTHROPIC_DEFAULT_OPUS_MODEL"], "gemini-quotio-next")
+        _ = try openMenu()
+    }
+
     /// 遍历生产生成的目录菜单逐项调用真实 CLI，包含原生 Default 与角色；不使用自行拼装的菜单。
     /// 旧型号必须先退出磁盘菜单，随后每个可选项只能向本地网关发送当前目录确认的 ID。
     func testCatalogManagedMenuRowsAndDefaultReachConfirmedGatewayModels() async throws {

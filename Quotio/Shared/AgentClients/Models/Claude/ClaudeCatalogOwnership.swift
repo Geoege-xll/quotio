@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 /// 托管归属是应用与用户文件之间的协议，不是 Claude modelPicker 的一部分。
 /// Claude 会规范化已知嵌套对象，但保留顶层未知键；因此把小型归属凭证放在根命名空间，
@@ -86,6 +87,74 @@ nonisolated enum ClaudeCatalogOwnership {
     private static func integerVersion(_ value: Any?) -> Int? {
         guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
         return Int(number.stringValue)
+    }
+}
+
+/// 新发布协议只登记本轮追加的整行指纹；旧版本的整菜单标记不能证明任何一行归属。
+nonisolated enum ClaudePublishedMenu {
+    static let key = "publishedRows"
+
+    static func source(url: String, token: String, apiKey: String?) -> String? {
+        guard let endpoint = ModelCatalogClient.claudeModelsURL(baseURL: url),
+              !token.isEmpty || !(apiKey?.isEmpty ?? true),
+              let encoded = try? JSONEncoder().encode([endpoint.absoluteString, token, apiKey ?? ""]) else { return nil }
+        return digest(encoded)
+    }
+
+    static func source(in settings: [String: Any]) -> String? {
+        guard let env = settings["env"] as? [String: Any], let url = env["ANTHROPIC_BASE_URL"] as? String,
+              settings["apiKeyHelper"] == nil, env["ANTHROPIC_CUSTOM_HEADERS"] == nil else { return nil }
+        return source(url: url, token: env["ANTHROPIC_AUTH_TOKEN"] as? String ?? "",
+                      apiKey: env["ANTHROPIC_API_KEY"] as? String)
+    }
+
+    static func canPublish(in settings: [String: Any]) -> Bool {
+        guard ClaudeCatalogOwnership.canWrite(in: settings) else { return false }
+        let root = settings[ClaudeCatalogOwnership.rootKey] as? [String: Any]
+        return root?[key] == nil || marker(in: settings) != nil
+    }
+
+    private static func marker(in settings: [String: Any]) -> [String: Any]? {
+        guard let root = settings[ClaudeCatalogOwnership.rootKey] as? [String: Any],
+              let marker = root[key] as? [String: Any],
+              let version = marker["version"] as? NSNumber, CFGetTypeID(version) != CFBooleanGetTypeID(),
+              version.stringValue == "1", marker["source"] is String, marker["rows"] is [String: String] else { return nil }
+        return marker
+    }
+
+    static func records(in settings: [String: Any], source: String) -> [String: String]? {
+        guard ClaudeCatalogOwnership.canWrite(in: settings), let marker = marker(in: settings),
+              marker["source"] as? String == source else { return nil }
+        return marker["rows"] as? [String: String]
+    }
+
+    static func recording(in settings: [String: Any], source: String, rows: [String: String]) -> [String: Any] {
+        var updated = settings
+        var root = settings[ClaudeCatalogOwnership.rootKey] as? [String: Any] ?? [:]
+        var marker = root[key] as? [String: Any] ?? [:]
+        marker["version"] = 1
+        marker["source"] = source
+        marker["rows"] = rows
+        root[key] = marker
+        updated[ClaudeCatalogOwnership.rootKey] = root
+        return updated
+    }
+
+    static func rows(from models: [AvailableModel]) -> [[String: String]] {
+        var seen = Set<String>()
+        return models.sorted { $0.id == $1.id ? $0.displayName < $1.displayName : $0.id < $1.id }.compactMap { model in
+            let reference = ClaudeModelReference(model.id)
+            guard reference.isLiteral, !reference.uses1M, seen.insert(model.id).inserted else { return nil }
+            return ["model": model.id, "label": model.displayName]
+        }
+    }
+
+    static func fingerprint(_ row: [String: Any]) throws -> String {
+        digest(try JSONSerialization.data(withJSONObject: row, options: [.sortedKeys]))
+    }
+
+    private static func digest(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 }
 

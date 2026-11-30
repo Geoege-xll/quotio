@@ -131,8 +131,8 @@ final class CallAnalyticsViewModel {
     func clearMemoryCaches() { reports.removeAll() }
 
     func reloadAfterMaintenance() async throws {
-        // 事实已删除时，即使磁盘重读失败也只能展示空状态，不能保留旧排行和报表。
-        snapshot = .empty
+        // 此回调仅在删除事务提交后调用，直接发布可信零值；慢读或读失败时也无须等首次采集。
+        snapshot = .cleared
         lastCompletedRefresh = nil
         errorMessage = nil
         do { snapshot = try await engine.cachedSnapshot() }

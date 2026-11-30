@@ -1,14 +1,50 @@
 import Foundation
-import CryptoKit
 import Yams
 
 /// 参考 EasyCLIProxyAPI 的 core_config/aliases.rs：配置来源优先、按协议写入 override，
-/// OAuth 注册表先通过专用接口刷新，再保存 YAML。这里不增加独立于 CPA 的默认策略。
+/// 别名与推理策略通过同一次 CPA 强版本条件提交；运行目录不充当配置回执。
 actor CPAModelAliasService {
     private let client: ManagementAPIClient
+    private let isCurrent: @Sendable () async -> Bool
     private var isSaving = false
 
-    init(client: ManagementAPIClient) { self.client = client }
+    init(client: ManagementAPIClient, isCurrent: @escaping @Sendable () async -> Bool) {
+        self.client = client
+        self.isCurrent = isCurrent
+    }
+
+    /// 已接受与目录已观察是两个事实。没有写后版本或写前对照证据时，仅报告已接受。
+    nonisolated struct Receipt: Sendable {
+        let version: ManagementAPIClient.ConfigVersion?
+        let alias: String
+        let shouldExist: Bool
+        let baselineConfirmed: Bool
+    }
+
+    private func checkSession() async throws {
+        try Task.checkCancellation()
+        guard await isCurrent() else { throw CancellationError() }
+    }
+
+    private func config() async throws -> (root: [String: Any], version: ManagementAPIClient.ConfigVersion?) {
+        try await checkSession()
+        let view = try await client.fetchVersionedConfigYAML()
+        try await checkSession()
+        return (try parse(view.yaml), view.version)
+    }
+
+    private func catalogIDs() async throws -> Set<String> {
+        Set(try await client.fetchCurrentLocalModelCatalog(isCurrent: isCurrent).map(\.id))
+    }
+
+    func confirms(_ receipt: Receipt, snapshot: CPAModelAliasSnapshot) async -> Bool {
+        guard receipt.baselineConfirmed, let version = receipt.version, snapshot.revision == version,
+              let ids = snapshot.catalogIDs, ids.contains(receipt.alias) == receipt.shouldExist else { return false }
+        // 别名定义的加载和目录请求会挂起。再次核对原盘强版本，拒绝写后被其他提交覆盖的迟到结果。
+        guard let current = try? await client.fetchVersionedConfigYAML(), current.version == version else { return false }
+        guard !Task.isCancelled else { return false }
+        return await isCurrent()
+    }
 
     /// 协议迁移只携带已有分组的身份与别名，不持有客户端、凭据或异步任务。
     /// 与别名的参数生成规则放在同一业务入口，避免提供商服务另造一套 effort 字段映射。
@@ -212,25 +248,16 @@ actor CPAModelAliasService {
         return root["payload"] as? [String: Any] ?? [:]
     }
 
-    private func setPayload(_ payload: [String: Any], in root: inout [String: Any]) {
-        if usesV8(root) {
-            var requests = root["requests"] as? [String: Any] ?? [:]
-            requests["payload"] = payload
-            root["requests"] = requests
-        } else { root["payload"] = payload }
+    nonisolated struct ValidationError: LocalizedError {
+        let key: String
+        var errorDescription: String? { key.localizedStatic() }
     }
 
-    private func failure(_ key: String) -> NSError {
-        NSError(domain: "CPAModelAliases", code: 1, userInfo: [NSLocalizedDescriptionKey: key.localizedStatic()])
-    }
-
-    private func revision(_ yaml: String) -> String {
-        SHA256.hash(data: Data(yaml.utf8)).map { String(format: "%02x", $0) }.joined()
-    }
+    private func failure(_ key: String) -> ValidationError { ValidationError(key: key) }
 
     private func parse(_ yaml: String) throws -> [String: Any] {
         // 完整解析器保留未被 UI 建模的字段；拒绝非映射配置，不靠正则改写敏感配置内容。
-        guard let root = try Yams.load(yaml: yaml) as? [String: Any] else {
+        guard let root = (try? Yams.load(yaml: yaml)) as? [String: Any] else {
             throw failure("cpaAliases.invalidConfig")
         }
         return root
@@ -260,9 +287,19 @@ actor CPAModelAliasService {
     }
 
     func load() async throws -> CPAModelAliasSnapshot {
-        let yaml = try await client.fetchModelAliasYAML()
-        let root = try parse(yaml)
-        let catalog = Set(try await client.fetchModelAliasCatalog().map { $0.lowercased() })
+        let view = try await config()
+        let ids = try? await catalogIDs()
+        try await checkSession()
+        return try await snapshot(root: view.root, version: view.version, ids: ids)
+    }
+
+    private func snapshot(root: [String: Any], version: ManagementAPIClient.ConfigVersion?,
+                          ids: Set<String>?) async throws -> CPAModelAliasSnapshot {
+        // 配置仍可浏览或删除明确条目；失败目录不等于成功空目录，也不能提供新增来源。
+        guard let ids else {
+            return .init(revision: version, sources: [], aliases: aliases(root), unavailableChannels: [], catalogIDs: nil)
+        }
+        let catalog = Set(ids.map { $0.lowercased() })
         var sources: [CPAModelAliasSource] = []
         for (legacySection, fallback, kind, protocolName) in sections {
             let section = sectionPath(legacySection, in: root)
@@ -306,9 +343,9 @@ actor CPAModelAliasService {
             } catch is CancellationError { throw CancellationError() }
             catch { unavailable.append(channel.key) }
         }
-        try Task.checkCancellation()
-        return .init(revision: revision(yaml), sources: sources.sorted { $0.id < $1.id },
-                     aliases: aliases(root), unavailableChannels: unavailable)
+        try await checkSession()
+        return .init(revision: version, sources: sources.sorted { $0.id < $1.id },
+                     aliases: aliases(root), unavailableChannels: unavailable, catalogIDs: ids)
     }
 
     private func normalizedChannel(_ provider: String) -> String {
@@ -367,7 +404,8 @@ actor CPAModelAliasService {
         return result.sorted { $0.alias.localizedStandardCompare($1.alias) == .orderedAscending }
     }
 
-    func create(source: CPAModelAliasSource, alias rawAlias: String, effort rawEffort: String, expectedRevision: String) async throws {
+    func create(source: CPAModelAliasSource, alias rawAlias: String, effort rawEffort: String,
+                expectedRevision: ManagementAPIClient.ConfigVersion) async throws -> Receipt {
         guard !isSaving else { throw failure("cpaAliases.busy") }
         isSaving = true
         defer { isSaving = false }
@@ -376,47 +414,42 @@ actor CPAModelAliasService {
         guard !alias.isEmpty, alias.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
               !alias.contains("*"), !alias.contains("?"), !alias.contains("("), !alias.contains(")"),
               alias.caseInsensitiveCompare(source.model) != .orderedSame else { throw failure("cpaAliases.invalidAlias") }
-        let fresh = try await load()
-        guard fresh.revision == expectedRevision, fresh.sources.contains(source) else { throw failure("cpaAliases.changed") }
+        let view = try await config()
+        let version = try writableVersion(view.version, expected: expectedRevision, root: view.root)
+        let ids = try await catalogIDs()
+        let fresh = try await snapshot(root: view.root, version: version, ids: ids)
+        guard fresh.sources.contains(source) else { throw failure("cpaAliases.changed") }
         guard selectedEffort.isEmpty || source.levels.contains(selectedEffort) else { throw failure("cpaAliases.unsupportedEffort") }
-        let catalog = try await client.fetchModelAliasCatalog()
-        guard !catalog.contains(where: { $0.caseInsensitiveCompare(alias) == .orderedSame }),
-              !fresh.aliases.contains(where: { $0.alias.caseInsensitiveCompare(alias) == .orderedSame }) else { throw failure("cpaAliases.duplicate") }
-        let yaml = try await client.fetchModelAliasYAML()
-        guard revision(yaml) == expectedRevision else { throw failure("cpaAliases.changed") }
-        var root = try parse(yaml)
+        guard !ids.contains(where: { $0.caseInsensitiveCompare(alias) == .orderedSame }),
+              !fresh.aliases.contains(where: { $0.alias.caseInsensitiveCompare(alias) == .orderedSame }) else {
+            throw failure("cpaAliases.duplicate")
+        }
+        var patch: [String: Any] = [:]
         if let channel = source.channel {
-            var oauth = oauthAliases(in: root)
-            var entries = oauth[channel] as? [[String: Any]] ?? []
+            var entries = try list(oauthAliases(in: view.root)[channel])
             var entry: [String: Any] = ["name": source.model, "alias": alias, "fork": true]
             if channel == "antigravity" { entry["force-mapping"] = true }
             entries.append(entry)
-            oauth[channel] = entries
-            setOAuthAliases(oauth, in: &root)
-        } else {
-            guard let section = source.section, let p = source.providerIndex, let m = source.modelIndex else {
-                throw failure("cpaAliases.changed")
-            }
-            var groups = providers(section, in: root)
-            guard groups.indices.contains(p),
-                  var models = groups[p]["models"] as? [Any], models.indices.contains(m),
+            patch["oauth"] = ["model-alias": [channel: entries]]
+        } else if let section = source.section, let p = source.providerIndex, let m = source.modelIndex {
+            var groups = providers(section, in: view.root)
+            guard groups.indices.contains(p), var models = groups[p]["models"] as? [Any], models.indices.contains(m),
                   let original = identity(models[m]), original.alias == source.model else { throw failure("cpaAliases.changed") }
             var entry = models[m] as? [String: Any] ?? ["name": original.name]
             entry["alias"] = alias
             if !selectedEffort.isEmpty, let display = text(entry["display-name"]) { entry["display-name"] = "\(display) (\(selectedEffort))" }
             models.append(entry)
             groups[p]["models"] = models
-            setProviders(groups, section: section, in: &root)
-        }
+            patch["api-keys"] = [String(section.dropFirst("api-keys.".count)): groups]
+        } else { throw failure("cpaAliases.changed") }
         if !selectedEffort.isEmpty {
-            var payload = payload(in: root)
-            var rules = payload["override"] as? [[String: Any]] ?? []
+            var rules = try list(payload(in: view.root)["override"])
             rules.append(["models": [["name": alias, "protocol": source.protocolName]],
                           "params": params(source: source, effort: selectedEffort)])
-            payload["override"] = rules
-            setPayload(payload, in: &root)
+            patch["requests"] = ["payload": ["override": rules]]
         }
-        try await persist(root, previousYAML: yaml)
+        let accepted = try await persist(patch, version: version)
+        return .init(version: accepted, alias: alias, shouldExist: true, baselineConfirmed: true)
     }
 
     private func params(source: CPAModelAliasSource, effort: String) -> [String: String] {
@@ -436,20 +469,23 @@ actor CPAModelAliasService {
         }
     }
 
-    func delete(_ entry: CPAModelAlias, expectedRevision: String) async throws {
+    func delete(_ entry: CPAModelAlias, expectedRevision: ManagementAPIClient.ConfigVersion) async throws -> Receipt {
         guard !isSaving else { throw failure("cpaAliases.busy") }
         isSaving = true
         defer { isSaving = false }
-        let yaml = try await client.fetchModelAliasYAML()
-        guard revision(yaml) == expectedRevision else { throw failure("cpaAliases.changed") }
-        var root = try parse(yaml)
+        let view = try await config()
+        let version = try writableVersion(view.version, expected: expectedRevision, root: view.root)
+        var root = view.root
         guard aliases(root).contains(entry) else { throw failure("cpaAliases.changed") }
+        var patch: [String: Any] = [:]
         if let channel = entry.channel {
             var oauth = oauthAliases(in: root)
-            var entries = oauth[channel] as? [[String: Any]] ?? []
+            var entries = try list(oauth[channel])
             entries.remove(at: entry.modelIndex)
             oauth[channel] = entries
             setOAuthAliases(oauth, in: &root)
+            // CPA 递归合并映射、整段替换列表。只提交变化频道，最后一项用显式 [] 删除。
+            patch["oauth"] = ["model-alias": [channel: entries]]
         } else if let section = entry.section, let p = entry.providerIndex {
             var groups = providers(section, in: root)
             guard groups.indices.contains(p), var models = groups[p]["models"] as? [Any],
@@ -457,76 +493,91 @@ actor CPAModelAliasService {
             models.remove(at: entry.modelIndex)
             groups[p]["models"] = models
             setProviders(groups, section: section, in: &root)
+            patch["api-keys"] = [String(section.dropFirst("api-keys.".count)): groups]
+        } else { throw failure("cpaAliases.changed") }
+        if !hasRemainingSelector(entry, in: root), let rules = try removingEffortTarget(entry, from: root) {
+            patch["requests"] = ["payload": ["override": rules]]
         }
-        // 别名删除后只移除对应的规则目标；共享规则中的其他模型和参数完整保留。
-        // 若另一来源仍使用同一别名，不能删除仍在生效的共享 payload 策略。
-        if !aliases(root).contains(where: { $0.alias.caseInsensitiveCompare(entry.alias) == .orderedSame }) {
-            var payload = payload(in: root)
-            if let rules = payload["override"] as? [[String: Any]] {
-                payload["override"] = rules.compactMap { rule -> [String: Any]? in
-                    guard let models = rule["models"] as? [[String: Any]] else { return rule }
-                    let kept = models.filter { text($0["name"])?.lowercased() != entry.alias.lowercased() }
-                    guard !kept.isEmpty else { return nil }
-                    var copy = rule
-                    copy["models"] = kept
-                    return copy
-                }
-                setPayload(payload, in: &root)
-            }
-        }
-        try await persist(root, previousYAML: yaml)
+        // 目录不可读不阻止配置删除；没有写前存在的证据则不能把一次空结果称作删除已生效。
+        let baseline = try? await catalogIDs()
+        let accepted = try await persist(patch, version: version)
+        return .init(version: accepted, alias: entry.alias, shouldExist: false, baselineConfirmed: baseline?.contains(entry.alias) == true)
     }
 
-    private func persist(_ root: [String: Any], previousYAML: String) async throws {
-        // 保存前再次检查乐观版本，避免覆盖其他客户端刚写入的配置。
-        // 多个配置节点不提供跨请求事务；后续步骤失败必须明确报告回滚失败，不能虚报成功。
-        guard try await client.fetchModelAliasYAML() == previousYAML else { throw failure("cpaAliases.changed") }
-        // 管理读取统一返回 v8 视图；异常旧结构拒绝保存，不能再向 v8 接口提交旧 YAML。
-        guard usesV8(root) else { throw failure("cpaAliases.invalidConfig") }
-        // v8 只更新发生变化的别名列表和 override 列表；官方接口负责校验、保存与重载。
-        // 整份 Yams.dump 会让无关服务商、密钥和注释失去原来的表示方式。
-        let previous = try parse(previousYAML)
-        typealias Change = (path: [String], before: Data?, after: Data?)
-        func encoded(_ value: Any?) throws -> Data? {
-            guard let value else { return nil }
-            // v8 配置 PUT 与服务商 PATCH 使用同一套 YAML 解码器；路径或
-            // base-url 若被 Foundation 写为转义斜杠，同样会遭到 invalid_body。
-            return try JSONSerialization.data(
-                withJSONObject: value,
-                options: [.fragmentsAllowed, .sortedKeys, .withoutEscapingSlashes]
-            )
+    private func hasRemainingSelector(_ entry: CPAModelAlias, in root: [String: Any]) -> Bool {
+        func matches(_ value: Any) -> Bool {
+            guard let model = identity(value) else { return false }
+            return model.name.caseInsensitiveCompare(entry.alias) == .orderedSame
+                || model.alias.caseInsensitiveCompare(entry.alias) == .orderedSame
         }
-        var changes: [Change] = []
-        func appendIfChanged(_ path: [String], old: Any?, new: Any?) throws {
-            let before = try encoded(old), after = try encoded(new)
-            if before != after { changes.append((path, before, after)) }
+        let sameProtocolOAuth = oauthAliases(in: root).contains { channel, models in
+            let name = channels.first { $0.key == channel }?.protocolName
+            return (name == nil || name == entry.protocolName) && (models as? [Any] ?? []).contains(where: matches)
         }
-        try appendIfChanged(["oauth", "model-alias"], old: oauthAliases(in: previous), new: oauthAliases(in: root))
-        for (legacy, _, _, _) in sections {
-            let section = sectionPath(legacy, in: root)
-            let family = String(section.dropFirst("api-keys.".count))
-            try appendIfChanged(["api-keys", family], old: providers(section, in: previous), new: providers(section, in: root))
-        }
-        try appendIfChanged(["requests", "payload", "override"],
-                            old: payload(in: previous)["override"], new: payload(in: root)["override"])
-        var completed: [Change] = []
-        do {
-            for change in changes {
-                try await client.putV8Config(path: change.path, body: change.after)
-                completed.append(change)
+        if sameProtocolOAuth { return true }
+        let families = root["api-keys"] as? [String: Any] ?? [:]
+        let knownProtocols = ["codex": "codex", "xai": "codex", "openai-compatibility": "openai",
+                              "kimi": "openai", "claude": "claude", "gemini": "gemini", "vertex": "gemini"]
+        // 同协议的上游 name 和 key 级模型也可能使用该策略；未知执行族仅做保守保留。
+        return families.contains { family, groups in
+            guard knownProtocols[family].map({ $0 == entry.protocolName }) != false else { return false }
+            return (groups as? [[String: Any]] ?? []).contains { group in
+                let models = group["models"] as? [Any] ?? []
+                let perKey = (group["keys"] as? [[String: Any]] ?? []).flatMap { $0["models"] as? [Any] ?? [] }
+                return (models + perKey).contains(where: matches)
             }
-        } catch {
-            let originalError = error
-            // 多个路径写入不是事务；后一步失败时尽力逆序恢复，并明确报告恢复失败。
-            var rollbackFailed = false
-            for change in completed.reversed() {
-                do { try await client.putV8Config(path: change.path, body: change.before) }
-                catch { rollbackFailed = true }
-            }
-            if rollbackFailed { throw failure("cpaAliases.partialSave") }
-            throw originalError
         }
-        return
+    }
 
+    private func removingEffortTarget(_ entry: CPAModelAlias, from root: [String: Any]) throws -> [[String: Any]]? {
+        let rules = try list(payload(in: root)["override"])
+        guard entry.effort != nil else { return nil }
+        let effortKeys: Set<String> = ["reasoning.effort", "reasoning_effort", "output_config.effort",
+                                       "generationConfig.thinkingConfig.thinkingLevel", "thinking.effort", "thinking.type"]
+        var changed = false
+        let updated = rules.compactMap { rule -> [String: Any]? in
+            guard let models = rule["models"] as? [[String: Any]], let values = rule["params"] as? [String: Any],
+                  !values.isEmpty, Set(values.keys).isSubset(of: effortKeys) else { return rule }
+            // 不认领协议通配或含额外选择条件的手工目标。更新共享规则时保留其余目标及字段。
+            let kept = models.filter { selector in
+                !(Set(selector.keys) == ["name", "protocol"]
+                    && text(selector["name"])?.caseInsensitiveCompare(entry.alias) == .orderedSame
+                    && text(selector["protocol"])?.caseInsensitiveCompare(entry.protocolName) == .orderedSame)
+            }
+            guard kept.count != models.count else { return rule }
+            if kept.isEmpty {
+                guard Set(rule.keys) == ["models", "params"] else { return rule }
+                changed = true
+                return nil
+            }
+            var copy = rule
+            copy["models"] = kept
+            changed = true
+            return copy
+        }
+        return changed ? updated : nil
+    }
+
+    private func list(_ value: Any?) throws -> [[String: Any]] {
+        guard let value else { return [] }
+        guard let list = value as? [[String: Any]] else { throw failure("cpaAliases.invalidConfig") }
+        return list
+    }
+
+    private func writableVersion(_ version: ManagementAPIClient.ConfigVersion?, expected: ManagementAPIClient.ConfigVersion,
+                                 root: [String: Any]) throws -> ManagementAPIClient.ConfigVersion {
+        guard usesV8(root) else { throw failure("cpaAliases.invalidConfig") }
+        guard let version else { throw failure("cpaAliases.versionUnavailable") }
+        guard version == expected else { throw ManagementAPIClient.ProviderConfigError.conflict }
+        return version
+    }
+
+    private func persist(_ patch: [String: Any], version: ManagementAPIClient.ConfigVersion) async throws -> ManagementAPIClient.ConfigVersion? {
+        // 只序列化修改的序列和祖先映射，其他节点由 CPA 保留；失败后不尝试恢复或重放。
+        guard let body = try? JSONSerialization.data(withJSONObject: patch, options: [.sortedKeys, .withoutEscapingSlashes]) else {
+            throw failure("cpaAliases.invalidConfig")
+        }
+        try await checkSession()
+        return try await client.patchV8Config(body, ifMatch: version)
     }
 }

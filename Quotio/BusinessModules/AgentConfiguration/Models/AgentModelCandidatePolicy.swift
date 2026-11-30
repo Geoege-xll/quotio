@@ -1,5 +1,29 @@
 import Foundation
 
+/// 目录状态来自所选端点的读取，不根据可展示候选数推断请求成功。
+nonisolated enum AgentModelCatalogStatus: Equatable {
+    case unconfirmed, loading, failed, empty
+    case ready(Set<String>)
+
+    var messageKey: String? {
+        switch self {
+        case .unconfirmed: "agents.models.catalogUnconfirmed"
+        case .loading: "agents.models.catalogLoading"
+        case .failed: "agents.models.failed"
+        case .empty: "agents.models.empty"
+        case .ready: nil
+        }
+    }
+
+    var confirmedIDs: Set<String>? {
+        switch self {
+        case .empty: []
+        case .ready(let ids): ids
+        default: nil
+        }
+    }
+}
+
 /// 客户端配置页的候选投影，只接受当前服务实际返回的请求 ID。
 /// 目录、别名元数据与当前已选值各有来源；旧值继续留在原草稿，不能混进实时目录冒充新候选。
 /// 本类型不读取账号、不发请求、不持有状态或 Task，也不根据提供商名称猜测模型路由。
@@ -10,8 +34,16 @@ nonisolated struct AgentModelCandidatePolicy {
     let selectedModel: String
     var allowsRoleSelection = true
     var slotModels: [ModelSlot: String] = [:]
+    /// 新表单将目录的裸 wire ID 与用户手动输入的 Claude 上下文选择器分开。
+    var usesExplicitClaudeContextEntry = false
 
     private var catalogIDs: Set<String> { Set(models.map(\.id)) }
+
+    private func isSelectableCatalogID(_ id: String) -> Bool {
+        guard agent == .claudeCode else { return true }
+        let reference = ClaudeModelReference(id)
+        return reference.isConfirmed(in: catalogIDs) && !(usesExplicitClaudeContextEntry && reference.uses1M)
+    }
 
     var selectedRole: ModelSlot? {
         guard agent == .claudeCode, allowsRoleSelection else { return nil }
@@ -26,16 +58,12 @@ nonisolated struct AgentModelCandidatePolicy {
     /// 别名必须以 alias 本身出现在当前目录中；只有目标型号出现不能证明别名已被该后端注册。
     /// 使用大小写敏感的完整 ID，保留合法前缀；不把本机配置中的映射当成远端可用性的证据。
     var confirmedAliases: [CPAModelAlias] {
-        aliases.filter { entry in
-            catalogIDs.contains(entry.alias) && (agent != .claudeCode
-                || ClaudeModelReference(entry.alias).isConfirmed(in: catalogIDs))
-        }
+        aliases.filter { catalogIDs.contains($0.alias) && isSelectableCatalogID($0.alias) }
     }
 
     var modelIDs: [String] {
         let aliasIDs = Set(confirmedAliases.map(\.alias))
-        return catalogIDs.filter { !$0.isEmpty && !aliasIDs.contains($0)
-            && (agent != .claudeCode || ClaudeModelReference($0).isConfirmed(in: catalogIDs)) }
+        return catalogIDs.filter { !$0.isEmpty && !aliasIDs.contains($0) && isSelectableCatalogID($0) }
             .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     }
 
@@ -53,14 +81,38 @@ nonisolated struct AgentModelCandidatePolicy {
         return !selectedModel.isEmpty && !isConfirmed(selectedModel)
     }
 
+    /// 角色循环或槽位限制不是端点缺少模型的证据；仅对确知缺失的字面值标不可用。
+    func selectionWarning(in status: AgentModelCatalogStatus) -> String? {
+        guard hasUnconfirmedSelection, status != .loading else { return nil }
+        if let role = nativeRole {
+            return allowsRoleSelection ? targetWarning(for: role, in: status) : "agents.models.unconfirmed"
+        }
+        if agent == .claudeCode, ClaudeModelReference(selectedModel).kind != .literal {
+            return "agents.models.unconfirmed"
+        }
+        guard let ids = status.confirmedIDs else { return "agents.models.unconfirmed" }
+        let listed = agent == .claudeCode ? ClaudeModelReference(selectedModel).isConfirmed(in: ids) : ids.contains(selectedModel)
+        return listed ? nil : "agents.models.savedUnavailable"
+    }
+
+    func targetWarning(for role: ModelSlot, in status: AgentModelCatalogStatus) -> String? {
+        guard isUnconfirmedTarget(for: role), status != .loading else { return nil }
+        guard let target = resolvedTarget(for: role), target.kind == .literal, let ids = status.confirmedIDs else {
+            return "agents.models.unconfirmed"
+        }
+        return target.isConfirmed(in: ids) ? nil : "agents.models.savedUnavailable"
+    }
+
     /// 手动输入与目录候选共用同一分类结果；禁止特殊指令，也禁止在实际模型槽中手填角色变体。
     /// 未确认的字面 ID 仍可保留为草稿，由严格保存计划明确拦截；此处不按相似名称猜替代型号。
     func canAddCustomModel(_ value: String) -> Bool {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !isConfirmed(trimmed),
-              !confirmedAliases.contains(where: { $0.alias == trimmed }) else { return false }
-        guard agent == .claudeCode else { return true }
+        guard !trimmed.isEmpty, !confirmedAliases.contains(where: { $0.alias == trimmed }) else { return false }
         let reference = ClaudeModelReference(trimmed)
+        // 目录确认了裸 ID，并不表示用户不能手工声明该 ID 的 [1m] 选择器。
+        let explicitContext = agent == .claudeCode && usesExplicitClaudeContextEntry && reference.uses1M
+        guard explicitContext || !isConfirmed(trimmed) else { return false }
+        guard agent == .claudeCode else { return true }
         switch reference.kind {
         case .empty, .special: return false
         case .role: return allowsRoleSelection && reference.uses1M

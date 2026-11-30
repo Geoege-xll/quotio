@@ -22,16 +22,83 @@ nonisolated enum ModelCatalogClient {
     @concurrent
     static func fetch(url: URL, apiKey: String, session: URLSession? = nil,
                       verifiesCredential: Bool = false) async throws -> (Data, URLResponse) {
+        try await request(url: url, apiKey: apiKey, session: session, directOnly: verifiesCredential)
+    }
+
+    /// Claude 的 Messages 基址不带 API 版本；同时兼容表单内部保存的历史 `/v1` 基址。
+    /// 只允许明确的 HTTP(S) 目标，拒绝 URL 内凭据和查询，避免读取与最终写入的连接含义不同。
+    static func claudeModelsURL(baseURL: String) -> URL? {
+        guard var endpoint = URLComponents(string: baseURL),
+              let scheme = endpoint.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = endpoint.host, !host.isEmpty, endpoint.user == nil, endpoint.password == nil,
+              endpoint.query == nil, endpoint.fragment == nil else { return nil }
+        var path = endpoint.percentEncodedPath
+        while path.hasSuffix("/") { path.removeLast() }
+        if !path.hasSuffix("/v1") { path += "/v1" }
+        endpoint.percentEncodedPath = path + "/models"
+        endpoint.queryItems = [URLQueryItem(name: "limit", value: "1000")]
+        return endpoint.url
+    }
+
+    /// 仅用将写给 Claude 的凭据读取目录。不调用推理，不启动 CLI，不读取登录凭据或调用密钥助手。
+    @concurrent
+    static func fetchClaudeGateway(baseURL: String, token: String? = nil, apiKey: String? = nil,
+                                   session: URLSession? = nil) async throws -> (Data, URLResponse) {
+        guard let url = claudeModelsURL(baseURL: baseURL) else { throw URLError(.badURL) }
+        let token = token.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+        let apiKey = apiKey.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+        guard token != nil || apiKey != nil else { throw URLError(.userAuthenticationRequired) }
+        guard [token, apiKey].compactMap({ $0 }).allSatisfy({ $0.rangeOfCharacter(from: .controlCharacters) == nil }) else {
+            throw URLError(.userAuthenticationRequired)
+        }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3)
+        request.httpMethod = "GET"
+        request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+        if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        if let apiKey { request.setValue(apiKey, forHTTPHeaderField: "x-api-key") }
+        let activeSession: URLSession
+        if let session {
+            activeSession = session
+        } else {
+            let configuration = ProxyConfigurationService.createProxiedConfigurationStatic(timeout: 3)
+            configuration.urlCredentialStorage = nil
+            configuration.httpCookieStorage = nil
+            configuration.httpShouldSetCookies = false
+            configuration.urlCache = nil
+            activeSession = URLSession(configuration: configuration)
+        }
+        defer { if session == nil { activeSession.finishTasksAndInvalidate() } }
+        return try await activeSession.data(for: request, delegate: NoRedirect())
+    }
+
+    /// 调用方先确认当前本机 CPA 会话的客户端密钥列表为空；传输层仍拒绝非本机地址和重定向。
+    @concurrent
+    static func fetchConfirmedKeylessLocalCPA(url: URL, session: URLSession? = nil) async throws -> (Data, URLResponse) {
+        guard url.scheme == "http", ["127.0.0.1", "localhost", "[::1]"].contains(url.host ?? ""),
+              url.path == "/v1/models", url.user == nil, url.password == nil, url.query == nil else {
+            throw URLError(.badURL)
+        }
+        if let session { return try await request(url: url, apiKey: nil, session: session, directOnly: true) }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.connectionProxyDictionary = [:]
+        let direct = URLSession(configuration: configuration)
+        defer { direct.finishTasksAndInvalidate() }
+        return try await request(url: url, apiKey: nil, session: direct, directOnly: true)
+    }
+
+    @concurrent
+    private static func request(url: URL, apiKey: String?, session: URLSession?,
+                                directOnly: Bool) async throws -> (Data, URLResponse) {
         var request = URLRequest(url: url)
-        request.addValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        if let apiKey { request.addValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization") }
         request.timeoutInterval = 10
-        if verifiesCredential {
-            // 保存前必须验证本次密钥，且携带 Bearer 的请求只能发往调用方明确指定的端点。
+        if directOnly {
+            // 当前认证或无认证证明只用于这一次明确的端点，不采用缓存或转发到其它来源。
             request.cachePolicy = .reloadIgnoringLocalCacheData
         }
         let activeSession = session ?? URLSession(configuration:
             ProxyConfigurationService.createProxiedConfigurationStatic(timeout: 10))
-        return try await activeSession.data(for: request, delegate: verifiesCredential ? NoRedirect() : nil)
+        return try await activeSession.data(for: request, delegate: directOnly ? NoRedirect() : nil)
     }
 
     private final class NoRedirect: NSObject, URLSessionTaskDelegate, Sendable {

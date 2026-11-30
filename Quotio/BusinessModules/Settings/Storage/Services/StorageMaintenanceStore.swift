@@ -15,8 +15,15 @@ nonisolated struct AnalyticsStorageSnapshot: Equatable, Sendable {
     let databaseBytes: Int64
     let walBytes: Int64
     let recordCounts: [AnalyticsStorageModule: Int64]
+    /// 展示行数可能为零，索引、待投影的事实和扫描进度仍可清理。
+    let modulesWithClearableData: Set<AnalyticsStorageModule>
 
     var totalBytes: Int64 { databaseBytes + walBytes }
+
+    /// 工具调用与 CPA 用量在本地尚无记录时也可设置起点，CPA 队列可能仍有未同步记录。
+    func canClear(_ module: AnalyticsStorageModule) -> Bool {
+        module == .callAnalytics || module == .dashboard || modulesWithClearableData.contains(module)
+    }
 }
 
 /// 删除数量包含选定模块的事实、汇总、索引和水位行；它与用户实际调用次数是不同概念。
@@ -39,10 +46,11 @@ actor StorageMaintenanceStore {
     /// 概况只执行标量查询；未建立数据库时返回空概况，不为了显示页面创建空库。
     func inspect() throws -> AnalyticsStorageSnapshot {
         guard FileManager.default.fileExists(atPath: database.url.path) else {
-            return AnalyticsStorageSnapshot(databaseBytes: 0, walBytes: 0, recordCounts: [:])
+            return AnalyticsStorageSnapshot(databaseBytes: 0, walBytes: 0, recordCounts: [:], modulesWithClearableData: [])
         }
         let tables = try existingTables()
         var counts: [AnalyticsStorageModule: Int64] = [:]
+        var modulesWithClearableData = Set<AnalyticsStorageModule>()
         for module in AnalyticsStorageModule.allCases {
             switch module {
             case .dashboard:
@@ -58,13 +66,20 @@ actor StorageMaintenanceStore {
                 counts[module] = try count("call_daily", existing: tables)
                     + count("call_agent_daily", existing: tables)
             }
+            // 复用删除白名单；只探测是否存在一行，无需再对扫描或索引表执行 COUNT。
+            if try (counts[module] ?? 0) > 0 || Self.clearableTables(for: module, existing: tables).contains(where: {
+                try database.scalarInt("SELECT 1 FROM \($0) LIMIT 1") != nil
+            }) {
+                modulesWithClearableData.insert(module)
+            }
         }
         return AnalyticsStorageSnapshot(databaseBytes: try size(of: database.url),
-            walBytes: try size(of: URL(fileURLWithPath: database.url.path + "-wal")), recordCounts: counts)
+            walBytes: try size(of: URL(fileURLWithPath: database.url.path + "-wal")), recordCounts: counts,
+            modulesWithClearableData: modulesWithClearableData)
     }
 
     /// 所选模块在同一个事务中删除，任一 SQL 失败或任务取消均整体回滚。
-    /// 保留并补齐旧版本迁移标记。客户端用量仍可重扫源日志；工具调用按本事务记录的重置时间过滤。
+    /// 保留并补齐旧版本迁移标记。工具调用和 CPA 用量按各自的清除边界过滤后续采集。
     func clearStatistics(_ modules: Set<AnalyticsStorageModule>) throws -> AnalyticsStorageClearResult {
         guard !modules.isEmpty else { return AnalyticsStorageClearResult(deletedCounts: [:]) }
         return try database.transaction {
@@ -104,6 +119,10 @@ actor StorageMaintenanceStore {
                     try database.markMigration(migration)
                 }
                 deletedCounts[module] = deleted
+            }
+            if modules.contains(.dashboard) {
+                // 单项清除和全部清除共享此事务。尽量靠近提交时间建立 CPA 起点，丢弃此前发起的执行。
+                try CPAUsageEventStore.recordClear(in: database)
             }
             return AnalyticsStorageClearResult(deletedCounts: deletedCounts)
         }

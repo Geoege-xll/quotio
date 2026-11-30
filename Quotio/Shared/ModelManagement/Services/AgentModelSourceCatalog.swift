@@ -47,12 +47,14 @@ nonisolated enum AgentModelSourceCatalog {
             complete = complete && results.allSatisfy { $0 != nil }
             registrations += results.compactMap { $0 }
         }
-        return projecting(selection, registrations: registrations, complete: complete)
+        // 即使已扫描所有返回的凭据，v8.1.8 也可能不列出配置内 API Key；不能据此标注某一账号独占。
+        return projecting(selection, registrations: registrations, complete: complete, includesAllRuntimeSources: false)
     }
 
     /// 精确匹配注册 ID，不按 owned_by、模型名称或账号邮箱推断支持关系。
     /// 查询部分失败时保持目录原有归属，不能凭不完整的账号集合声称已确认固定账号或账号池。
-    static func projecting(_ selection: AgentModelCatalogService.Selection, registrations: [Registration], complete: Bool)
+    static func projecting(_ selection: AgentModelCatalogService.Selection, registrations: [Registration], complete: Bool,
+                           includesAllRuntimeSources: Bool = true)
         -> AgentModelCatalogService.Selection {
         func project(_ model: AvailableModel) -> AvailableModel {
             var result = model
@@ -61,7 +63,7 @@ nonisolated enum AgentModelSourceCatalog {
             let platforms = Array(Set(matches.map(\.platform).filter { !$0.isEmpty })).sorted()
             let identities = Set(matches.map(\.credentialID))
             let accounts = Set(matches.compactMap(\.account))
-            let single = identities.count == 1 && accounts.count == 1 && platforms.count == 1
+            let single = includesAllRuntimeSources && identities.count == 1 && accounts.count == 1 && platforms.count == 1
             result.displaySource = .init(platforms: platforms, account: single ? accounts.first : nil,
                                          isAccountPool: identities.count > 1)
             // 相同 ID 的来源名称不一致时保持目录已有名称，不任意挑一个账号的标题。

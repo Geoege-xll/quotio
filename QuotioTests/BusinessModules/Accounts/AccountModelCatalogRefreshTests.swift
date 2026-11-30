@@ -84,6 +84,10 @@ final class AccountModelCatalogRefreshTests: XCTestCase {
             else { UserDefaults.standard.removeObject(forKey: "persisted.disabledAuthFiles") }
             try? FileManager.default.removeItem(at: directory)
         }
+        // 启停和删除入口依赖当前会话已确认的 CPA 账号目录；通过注入的 v8 客户端完成该前置条件。
+        let confirmed = await root.refreshData(refreshQuotas: false)
+        XCTAssertTrue(confirmed)
+        XCTAssertTrue(root.hasCurrentCPAAccountDirectory)
         let loaded = await setup.loadModels()
         XCTAssertTrue(loaded)
         return Fixture(root: root, setup: setup, catalog: catalog, state: state, mode: mode, disabled: disabled, enabled: enabled)
@@ -98,6 +102,7 @@ final class AccountModelCatalogRefreshTests: XCTestCase {
         let unconfirmed = AgentModelCandidatePolicy(agent: .codexCLI, models: f.setup.currentModelCandidates,
             aliases: [], selectedModel: "exclusive-model")
         XCTAssertTrue(unconfirmed.hasUnconfirmedSelection)
+        XCTAssertEqual(unconfirmed.selectionWarning(in: f.setup.modelCatalogStatus), "agents.models.savedUnavailable")
         await f.root.toggleAuthFileDisabled(f.disabled)
         XCTAssertEqual(Set(f.setup.currentModelCandidates.map(\.id)), ["shared-model", "exclusive-model"])
         let count = await f.catalog.count

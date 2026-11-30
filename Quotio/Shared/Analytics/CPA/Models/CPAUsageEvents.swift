@@ -3,9 +3,26 @@ import CryptoKit
 
 /// 仅保存筛选和性能分析需要的元数据。原始账号来源、API 密钥、IP、请求/错误正文不进入归档。
 nonisolated struct CPAUsageContext: Codable, Sendable, Equatable {
+    /// 仅保留 CPA 在该次执行上报的凭据类型；兼容旧快照，且不持久化任意源字符串。
+    enum CredentialKind: String, Codable, Sendable {
+        case apiKey, oauth
+    }
+
     var sourceID: String?
     var apiKeyID: String?
-    var apiKeyLabel: String?
+    /// 兼容旧调用方，但不保存或解码旧版密钥尾号；Codable 只处理存储字段。
+    var apiKeyLabel: String? {
+        get { nil }
+        set { }
+    }
+
+    /// 展示只用完整摘要的短标识，筛选仍使用原有完整摘要。旧的非摘要标识不直接显示。
+    static func keyDisplayIdentifier(_ keyID: String) -> String {
+        let hex = CharacterSet(charactersIn: "0123456789abcdefABCDEF")
+        let fingerprint = keyID.count == 64 && keyID.unicodeScalars.allSatisfy { hex.contains($0) }
+            ? keyID : digest("legacy-key-id:" + keyID)
+        return "#" + fingerprint.prefix(8)
+    }
     var canceled = false
     var statusCode: Int?
     /// 只归档有限的失败类型。旧事件缺省 nil，仍可按状态码提供通用解释。
@@ -23,6 +40,7 @@ nonisolated struct CPAUsageContext: Codable, Sendable, Equatable {
     var traceID: String?
     var executionID: String?
     var authIndexID: String?
+    var credentialKind: CredentialKind?
     /// 客户端仅保留有限的产品分类，原始 User-Agent 可能含本地路径等信息，不落盘。
     var client: String?
     var stream: Bool?
@@ -34,6 +52,7 @@ nonisolated struct CPAUsageContext: Codable, Sendable, Equatable {
         case effort = "reasoning_effort", executor = "executor_type"
         case requestID = "request_id", traceID = "trace_id", executionID = "execution_id"
         case authIndex = "auth_index", userAgent = "user_agent", stream
+        case authType = "auth_type"
         case responseModel = "response_model"
     }
     private enum TokenKeys: String, CodingKey {
@@ -75,6 +94,11 @@ nonisolated struct CPAUsageContext: Codable, Sendable, Equatable {
         context.traceID = try identity(c, key: .traceID, namespace: "trace:")
         context.executionID = try identity(c, key: .executionID, namespace: "execution:")
         context.authIndexID = try identity(c, key: .authIndex, namespace: "auth-index:")
+        switch (try? c.decode(String.self, forKey: .authType))?.lowercased() {
+        case "apikey", "api_key": context.credentialKind = .apiKey
+        case "oauth": context.credentialKind = .oauth
+        default: break
+        }
         if let agent = try c.decodeIfPresent(String.self, forKey: .userAgent) {
             context.client = clientName(userAgent: agent)
         }
@@ -86,8 +110,7 @@ nonisolated struct CPAUsageContext: Codable, Sendable, Equatable {
         }
         if let key = try c.decodeIfPresent(String.self, forKey: .apiKey), !key.isEmpty {
             context.apiKeyID = digest(key)
-            // 最后四位只用于用户识别；过短的值不显示，避免把短密钥完整暴露在界面。
-            context.apiKeyLabel = key.count > 8 ? "****" + key.suffix(4) : "****"
+            // 只保留稳定摘要用于关联和筛选，不派生或保存原始密钥的任何片段。
         } else if let hash = try c.decodeIfPresent(String.self, forKey: .apiKeyHash), !hash.isEmpty {
             let hex = CharacterSet(charactersIn: "0123456789abcdefABCDEF")
             context.apiKeyID = hash.count == 64 && hash.unicodeScalars.allSatisfy({ hex.contains($0) })

@@ -21,6 +21,7 @@ final class CPAUsageDashboardViewModel {
         let limit: Int
         let active: Bool
         var refreshRevision = 0
+        var resetRevision = 0
     }
 
     func requestRefresh() { refreshRevision &+= 1 }
@@ -29,13 +30,19 @@ final class CPAUsageDashboardViewModel {
     func result(matching query: Query) -> CPAUsageDashboardReport? {
         guard let previous, previous.selection == query.selection,
               previous.dimension == query.dimension, previous.metric == query.metric else { return nil }
-        return result
+        return result(forResetRevision: query.resetRevision)
+    }
+
+    func result(forResetRevision revision: Int) -> CPAUsageDashboardReport? {
+        previous?.resetRevision == revision ? result : nil
     }
 
     func load(_ query: Query, store: UsageStatisticsStore, now: Date = .now) async -> Bool {
+        guard query.resetRevision == store.statisticsResetRevision else { return false }
         let token = UUID()
         generation = token
-        if let previous, previous.selection != query.selection || previous.dimension != query.dimension || previous.metric != query.metric {
+        if let previous, previous.selection != query.selection || previous.dimension != query.dimension
+            || previous.metric != query.metric || previous.resetRevision != query.resetRevision {
             result = nil
         }
         previous = query
@@ -44,12 +51,14 @@ final class CPAUsageDashboardViewModel {
             let value = try await store.queryDashboard(query.selection, dimension: query.dimension,
                 metric: query.metric, limit: query.limit, now: now)
             try Task.checkCancellation()
-            guard generation == token else { return false }
+            guard generation == token, query.resetRevision == store.statisticsResetRevision else { return false }
             // 无变化的后台查询不重新发布整份图表，减少轮询导致的无效布局与重绘。
             if result?.hasSamePresentation(as: value) != true { result = value }
             return true
         } catch {
-            if generation == token && !Task.isCancelled { errorKey = "usage.records.readFailed" }
+            if generation == token, query.resetRevision == store.statisticsResetRevision, !Task.isCancelled {
+                errorKey = "usage.records.readFailed"
+            }
             return false
         }
     }

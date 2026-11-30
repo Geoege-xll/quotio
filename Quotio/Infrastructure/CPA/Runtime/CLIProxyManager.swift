@@ -615,9 +615,34 @@ final class CLIProxyManager {
         updateConfigProxyURL(isValid ? sanitized : nil)
     }
     
-    /// 保存中的服务商在代理运行时立即通过 v8 接口重载；停止状态等下次启动再同步。
-    func syncCustomProvidersToConfig() async throws {
-        guard proxyStatus.running else { return }
+    /// 只接受运行中本机 CPA 的精确客户端目录地址；URL 相似、隧道或尚未完成的密钥刷新都不能授权无认证读取。
+    func isCurrentLocalCatalog(_ endpoint: URL, session: UUID) -> Bool {
+        proxyStatus.running && runtimeSessionID == session
+            && ModelCatalogClient.modelsURL(baseURL: baseURL + "/v1") == endpoint
+    }
+
+    func confirmKeylessLocalCatalog(_ endpoint: URL, session: UUID, using managementClient: ManagementAPIClient? = nil) async throws {
+        guard !Task.isCancelled, isCurrentLocalCatalog(endpoint, session: session) else { throw CancellationError() }
+        let managementEndpoint = ManagementAPIClient.managementURL(for: baseURL)
+        let client = managementClient ?? ManagementAPIClient(baseURL: managementEndpoint, authKey: managementKey)
+        defer { if managementClient == nil { Task { await client.invalidate() } } }
+        // 复用管理客户端时仍应核对同一个本机端口和管理根，不能借用其它端点的空数组。
+        guard client.isBound(to: managementEndpoint) else { throw URLError(.badURL) }
+        let keys = try await client.fetchConfirmedClientAPIKeys()
+        guard !Task.isCancelled, isCurrentLocalCatalog(endpoint, session: session) else { throw CancellationError() }
+        guard keys.isEmpty else { throw URLError(.userAuthenticationRequired) }
+    }
+
+    enum ProviderSyncResult {
+        case stopped, noChange, insufficientEvidence
+        case catalogObserved
+    }
+
+    /// 停止状态只保存本地；运行中才提交带条件的写入并观察同一会话。
+    func syncCustomProvidersToConfig(catalogKey: String?, removingProviderID: UUID? = nil,
+                                     onAccepted: () -> Void) async throws -> ProviderSyncResult {
+        guard proxyStatus.running else { return .stopped }
+        let session = runtimeSessionID
         if providerSyncInProgress {
             await withCheckedContinuation { providerSyncWaiters.append($0) }
         } else {
@@ -630,11 +655,82 @@ final class CLIProxyManager {
                 providerSyncWaiters.removeFirst().resume()
             }
         }
-        // 等待轮到本次同步后再次检查运行状态；服务可能已被用户关闭。
-        guard proxyStatus.running else { return }
+        // 排队时的运行会话结束后，不能把旧页面的操作或观察附到另一个进程。
+        guard !Task.isCancelled, proxyStatus.running, runtimeSessionID == session else { throw CancellationError() }
         let client = ManagementAPIClient(baseURL: "\(baseURL)/v8/management", authKey: managementKey)
         defer { Task { await client.invalidate() } }
-        try await applyV8ProviderPatch(using: client)
+        let configURL = URL(fileURLWithPath: configPath)
+        let source = try Data(contentsOf: configURL)
+        let patch = try prepareV8ProviderPatch(source: source, removingProviderID: removingProviderID)
+        // 显式删除未找到足以写入的归属证据，不能等同于「已同步／没有变化」。
+        guard let data = patch.data else { return removingProviderID == nil ? .noChange : .insufficientEvidence }
+        let desired = CustomProviderService.shared.v8CatalogObservation(source: source, patch: data)
+        let endpoint = ModelCatalogClient.modelsURL(baseURL: baseURL + "/v1")
+        // 仅对本地 CPA /models 使用当前客户端 key，不向管理端点、代理或重定向传输端发送它。
+        let observationConfig = URLSessionConfiguration.ephemeral
+        observationConfig.timeoutIntervalForResource = 0.75
+        observationConfig.connectionProxyDictionary = [:]
+        let observationSession = URLSession(configuration: observationConfig)
+        defer { observationSession.invalidateAndCancel() }
+        let key = catalogKey.flatMap { $0.isEmpty ? nil : $0 }
+        func readCatalog() async throws -> Set<String> {
+            guard let endpoint, isCurrentLocalCatalog(endpoint, session: session) else { throw CancellationError() }
+            let result: (Data, URLResponse)
+            if let key {
+                result = try await ModelCatalogClient.fetch(url: endpoint, apiKey: key,
+                    session: observationSession, verifiesCredential: true)
+            } else {
+                // 写前、写后的无认证读取分别核对；无法证明无密钥时只缺少观察证据，不阻止已授权的条件保存。
+                try await confirmKeylessLocalCatalog(endpoint, session: session, using: client)
+                result = try await ModelCatalogClient.fetchConfirmedKeylessLocalCPA(url: endpoint, session: observationSession)
+            }
+            guard (result.1 as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+            return Set(try ModelCatalog.parse(result.0).map(\.id))
+        }
+        let baseline = desired == nil ? nil : try? await readCatalog()
+        guard !Task.isCancelled, proxyStatus.running, runtimeSessionID == session else { throw CancellationError() }
+        try CustomProviderService.shared.stageV8ProviderSync(source: source, patch: data, providers: patch.providers)
+        let acceptedTag = try await submitStagedV8ProviderPatch(data, source: source, client: client)
+        // 版本回执已成立。换会话只中止观察和旧会话的归属提交，不撤回界面的已接受状态。
+        onAccepted()
+        guard !Task.isCancelled, proxyStatus.running, runtimeSessionID == session else { return .insufficientEvidence }
+        do { try CustomProviderService.shared.finishV8ProviderSync(accepted: true) }
+        catch { return .insufficientEvidence }
+        guard let desired, let baseline, desired.matches(baseline, beforeWrite: true) else {
+            return .insufficientEvidence
+        }
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(3))
+        while clock.now < deadline {
+            guard !Task.isCancelled, proxyStatus.running, runtimeSessionID == session else { return .insufficientEvidence }
+            guard let current = try? Data(contentsOf: configURL),
+                  ManagementAPIClient.providerConfigETag(current) == acceptedTag else { return .insufficientEvidence }
+            if let catalog = try? await readCatalog() {
+                guard !Task.isCancelled, proxyStatus.running, runtimeSessionID == session else { return .insufficientEvidence }
+                if clock.now < deadline, desired.matches(catalog, beforeWrite: false),
+                   let current = try? Data(contentsOf: configURL),
+                   ManagementAPIClient.providerConfigETag(current) == acceptedTag { return .catalogObserved }
+            }
+            do { try await Task.sleep(for: .milliseconds(200)) }
+            catch { return .insufficientEvidence }
+        }
+        return .insufficientEvidence
+    }
+
+    private func prepareV8ProviderPatch(
+        source: Data, removingProviderID: UUID? = nil, legacyOwnedProviderIDs: Set<UUID> = [],
+        legacyOwnedKeys: [String: Set<String>] = [:]
+    ) throws -> (data: Data?, providers: [CustomProvider]) {
+        let service = CustomProviderService.shared
+        // 先用这次读取的磁盘字节对账；本地对象已被删除时也不会丢掉中断写入的归属证明。
+        try service.reconcileV8ProviderSync(source: source)
+        let providers = service.providers
+        if let removingProviderID {
+            return (try service.makeV8ProviderRemoval(source: source, id: removingProviderID), providers)
+        }
+        let data = try service.makeV8ProviderPatch(source: source,
+            legacyOwnedProviderIDs: legacyOwnedProviderIDs, legacyOwnedKeys: legacyOwnedKeys, managedProviders: providers)
+        return (data, providers)
     }
 
     private func applyV8ProviderPatch(
@@ -642,32 +738,27 @@ final class CLIProxyManager {
         legacyOwnedProviderIDs: Set<UUID> = [],
         legacyOwnedKeys: [String: Set<String>] = [:]
     ) async throws {
-        // 在网络 await 前固定本轮界面状态；若用户同时继续编辑，快照不能错记成尚未提交的新值。
-        let providersSnapshot = CustomProviderService.shared.providers
-        var stablePatch: Data?
-        var foundStableSnapshot = false
-        for _ in 0..<3 {
-            let source = try Data(contentsOf: URL(fileURLWithPath: configPath))
-            let patch = try CustomProviderService.shared.makeV8ProviderPatch(
-                configPath: configPath, legacyOwnedProviderIDs: legacyOwnedProviderIDs,
-                legacyOwnedKeys: legacyOwnedKeys,
-                managedProviders: providersSnapshot
-            )
-            // v8 的凭据族是整体数组；构造期间若别的客户端改了文件，立即重算以免覆盖新组。
-            guard source == (try Data(contentsOf: URL(fileURLWithPath: configPath))) else { continue }
-            stablePatch = patch
-            foundStableSnapshot = true
-            break
-        }
-        guard foundStableSnapshot else {
-            throw ProxyError.networkError("CPA 配置同时被其他客户端修改，请重试服务商同步")
-        }
-        if let stablePatch { try await client.patchV8Config(stablePatch) }
-        // CPA 确认接收（或配置已经一致）后才记录受管理的模型与请求头。
-        // 网络失败时保留旧快照，下次同步仍能识别应删除的字段。
-        try CustomProviderService.shared.markV8ProvidersSynced(providersSnapshot)
+        // 启动与迁移继续沿用原入口，但不绕开条件写入；只有确认后才记录本轮归属。
+        let session = runtimeSessionID
+        let source = try Data(contentsOf: URL(fileURLWithPath: configPath))
+        let patch = try prepareV8ProviderPatch(source: source, legacyOwnedProviderIDs: legacyOwnedProviderIDs,
+                                               legacyOwnedKeys: legacyOwnedKeys)
+        guard let data = patch.data else { return }
+        try CustomProviderService.shared.stageV8ProviderSync(source: source, patch: data, providers: patch.providers)
+        _ = try await submitStagedV8ProviderPatch(data, source: source, client: client)
+        guard !Task.isCancelled, runtimeSessionID == session else { throw CancellationError() }
+        try CustomProviderService.shared.finishV8ProviderSync(accepted: true)
     }
-    
+
+    private func submitStagedV8ProviderPatch(_ data: Data, source: Data, client: ManagementAPIClient) async throws -> String {
+        do { return try await client.patchV8ProviderConfig(data, basedOn: source) }
+        catch let error as ManagementAPIClient.ProviderConfigError where error == .conflict || error == .rejected {
+            // 明确拒绝不会提交；只有回执未知才保留暂记，避免将碰巧吻合的外部改动归为本应用。
+            try CustomProviderService.shared.finishV8ProviderSync(accepted: false)
+            throw error
+        }
+    }
+
     var isBinaryInstalled: Bool {
         storageManager.hasInstalledVersion
     }

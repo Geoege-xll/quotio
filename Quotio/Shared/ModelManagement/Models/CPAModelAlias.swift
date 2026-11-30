@@ -28,10 +28,12 @@ nonisolated struct CPAModelAlias: Identifiable, Hashable, Sendable {
 }
 
 nonisolated struct CPAModelAliasSnapshot: Sendable {
-    let revision: String
+    let revision: ManagementAPIClient.ConfigVersion?
     let sources: [CPAModelAliasSource]
     let aliases: [CPAModelAlias]
     let unavailableChannels: [String]
+    /// nil 表示尚无目录证据；成功空目录是非 nil 的空集合。
+    let catalogIDs: Set<String>?
 }
 
 /// 同名别名可能存在于不同来源中；只有所有匹配条目的强度一致，才显示单一确定值。

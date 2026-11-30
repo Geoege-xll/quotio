@@ -38,6 +38,7 @@ struct ClaudeSubagentModelSection: View {
                     availableModels: viewModel.currentModelCandidates,
                     isFetchingModels: viewModel.isFetchingModels,
                     onRefresh: { Task { await viewModel.loadModels(forceRefresh: true, sessionID: configurationSessionID) } },
+                    catalogStatus: viewModel.modelCatalogStatus,
                     // 跟随角色的说明也使用其完整请求，不能把该槽独立的 1M 后缀丢掉。
                     slotModels: Dictionary(uniqueKeysWithValues: config.configuredClaudeSlots.map { ($0, config.claudeRequestModel(for: $0)) }),
                     aliases: aliases, showsHeader: false, isCompact: true,
@@ -98,6 +99,7 @@ struct ClaudeModelPanelPreview: View {
     var configurationPlan: ClaudeConfigurationPlan? = nil
     @State private var isExpanded = false
     @State private var showsCompletion = false
+    @FocusState private var disclosureFocused: Bool
     /// 面板只消费共享计划的解析结果，不修改原草稿；JSON 和 Shell 生成也使用同一规则。
     private var resolvedConfiguration: AgentConfiguration {
         plan.configuration
@@ -155,7 +157,19 @@ struct ClaudeModelPanelPreview: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .focused($disclosureFocused)
+            // 焦点环不改变原位置或点击区域；辅助技术也不必从箭头或计数猜测展开状态。
+            .overlay {
+                if disclosureFocused {
+                    Capsule().strokeBorder(Color.accentColor, lineWidth: 2)
+                        .padding(-4)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
             .accessibilityLabel("agents.claudePicker.preview".localized())
+            .accessibilityValue((isExpanded ? "a11y.disclosure.expanded" : "a11y.disclosure.collapsed").localized())
+            .accessibilityIdentifier("agentConfiguration.claudeModelPreview")
 
             if isExpanded {
                 // 两种预览只是视图状态，统一分段控件直接绑定原状态，不触发配置保存或模型切换。
@@ -177,6 +191,8 @@ struct ClaudeModelPanelPreview: View {
                             // 这是预览排版，不伪造一个能够修改 CLI 内置 Default 描述的配置字段。
                             previewRow("Default", description: ClaudeModelPresentation.platformModel(configuration.claudeDefaultRequestModel,
                                 availableModels: availableModels, hints: configuration.claudeModelPlatformHints))
+                                .accessibilityElement(children: .combine)
+                                .accessibilityIdentifier("agentConfiguration.claudeModelPreview.default")
                             if configuration.claudeModelPicker.mode == .native || configuration.claudeModelPicker.mode == .append {
                                 ForEach(ModelSlot.allCases) { slot in
                                     previewRow(plan.displayName(for: slot), description: roleDescription(slot))

@@ -260,12 +260,18 @@ final class ClaudeConfigurationCompatibilityTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(10))
         }
         XCTAssertEqual(vm.claudeCompatibilityModels.count, models.count)
-        XCTAssertFalse(try XCTUnwrap(vm.claudeCompatibilityPlan).migrations.isEmpty)
-        vm.currentConfiguration?.apiKey = "new-client-key"
-        XCTAssertTrue(vm.claudeCompatibilityModels.isEmpty)
+        XCTAssertTrue(vm.hasVerifiedClaudeGateway)
+        // 新弹窗仅接受字段级编辑；已验证的目录也不能隐式迁移旧菜单。
         XCTAssertTrue(try XCTUnwrap(vm.claudeCompatibilityPlan).migrations.isEmpty)
-        vm.currentConfiguration?.apiKey = "fixture"
-        vm.currentConfiguration?.proxyURL = "https://other.invalid/v1"
+        vm.updateClaudeGatewayToken("new-client-key")
+        XCTAssertFalse(vm.hasVerifiedClaudeGateway)
+        XCTAssertTrue(vm.claudeCompatibilityModels.isEmpty)
+        let reloaded = await vm.loadModels(forceRefresh: true, sessionID: id)
+        XCTAssertTrue(reloaded)
+        XCTAssertTrue(vm.hasVerifiedClaudeGateway)
+        vm.updateClaudeGatewayURL("https://other.invalid/v1")
+        XCTAssertFalse(vm.hasVerifiedClaudeGateway)
+        XCTAssertEqual(vm.currentConfiguration?.apiKey, "")
         XCTAssertTrue(vm.claudeCompatibilityModels.isEmpty)
         vm.dismissConfiguration(sessionID: id)
         XCTAssertNil(vm.claudeCompatibilityPlan)

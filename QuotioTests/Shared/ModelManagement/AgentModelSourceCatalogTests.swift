@@ -61,8 +61,11 @@ final class AgentModelSourceCatalogTests: XCTestCase {
                                          authKey: "fixture-management", configuration: configuration)
         addTeardownBlock { await client.invalidate(); LifecycleHTTPProtocol.remove(host: host) }
         let result = try await AgentModelSourceCatalog.enrich(selection(), client: client)
-        XCTAssertEqual(result.catalog.first?.displaySource?.account, "work@test.invalid")
-        XCTAssertEqual(result.catalog.first?.name, "Friendly Model")
+        let model = try XCTUnwrap(result.catalog.first)
+        XCTAssertNil(model.displaySource?.account, "凭据目录未覆盖所有配置内密钥，不能声明此 ID 只归一个账号")
+        XCTAssertEqual(model.displaySource?.platforms, ["codex"])
+        XCTAssertEqual(model.displaySource?.isAccountPool, false)
+        XCTAssertEqual(model.name, "Friendly Model")
         XCTAssertEqual(state.requestCount, 2, "禁用账号不能贡献名称、来源或额外请求")
     }
 
@@ -78,7 +81,8 @@ final class AgentModelSourceCatalogTests: XCTestCase {
                 }
                 let query = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first?.value
                 XCTAssertTrue(query == "a" || query == "b")
-                return .reply(query == "a" ? #"{"models":[{"id":"model-a"}]}"# : #"{"models":[{"id":"model-b"}]}"#)
+                return .reply(query == "a" ? #"{"models":[{"id":"model-a","display_name":"Fixture A"}]}"#
+                                           : #"{"models":[{"id":"model-b","display_name":"Fixture B"}]}"#)
             }
             LifecycleHTTPProtocol.register(state, host: host)
             let transport = URLSessionConfiguration.ephemeral
@@ -93,9 +97,10 @@ final class AgentModelSourceCatalogTests: XCTestCase {
                 XCTAssertTrue(result.catalog.allSatisfy { $0.displaySource == nil })
                 XCTAssertEqual(state.requestCount, 1, "歧义身份不能反复按同一文件名查询后冒充账号池")
             } else {
-                XCTAssertEqual(result.catalog[0].displaySource?.account, "a@test.invalid")
-                XCTAssertEqual(result.catalog[1].displaySource?.account, "b@test.invalid")
-                XCTAssertTrue(result.catalog.allSatisfy { $0.displaySource?.isAccountPool == false })
+                XCTAssertEqual(result.catalog.map(\.name), ["Fixture A", "Fixture B"], "应分别请求两个唯一后端 ID")
+                XCTAssertEqual(state.requestCount, 3)
+                XCTAssertTrue(result.catalog.allSatisfy { $0.displaySource?.account == nil && $0.displaySource?.isAccountPool == false },
+                              "查到两份不同注册元数据不代表已穷尽这两个模型的运行来源")
             }
         }
     }

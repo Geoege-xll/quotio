@@ -7,27 +7,14 @@ struct StorageDataScreen: View {
     @Environment(\.locale) private var locale
     @State private var showsClearConfirmation = false
     @State private var pendingModules = Set<AnalyticsStorageModule>()
+    /// 客户端历史用量入口已下线。清除全部仍兼容清理升级前遗留的账本与扫描进度。
+    private static let displayedModules = AnalyticsStorageModule.allCases.filter { $0 != .clientUsage }
 
     var body: some View {
         Form {
             overviewSection
             dataManagementSection
             maintenanceSection
-
-            if service.isBusy {
-                Section { ProgressView("storage.operation.running".localized()).controlSize(.small) }
-            }
-            if let key = service.errorKey {
-                Section {
-                    Label(key.localized(), systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-                }
-            } else if let key = service.messageKey {
-                Section {
-                    Label(key.localized(), systemImage: "checkmark.circle")
-                        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                }
-            }
         }
         .formStyle(.grouped)
         .modifier(SettingsPageBackground())
@@ -53,22 +40,63 @@ struct StorageDataScreen: View {
             LabeledContent("storage.database.total".localized(), value: size(service.snapshot?.totalBytes))
             LabeledContent("storage.database.file".localized(), value: size(service.snapshot?.databaseBytes))
             LabeledContent("storage.database.wal".localized(), value: size(service.snapshot?.walBytes))
-            Button("storage.inspect.refresh".localized()) { Task { await service.inspect() } }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) { overviewButtons }
+                VStack(alignment: .leading, spacing: 8) { overviewButtons }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            // 清除、回收与刷新共用同一快照，结果紧挨实际文件大小，便于确认动作是否生效。
+            operationFeedback
         } header: { Text("storage.overview.title".localized()) }
           footer: { Text("storage.overview.help".localized()) }
     }
 
+    @ViewBuilder
+    private var overviewButtons: some View {
+        Button("storage.inspect.refresh".localized()) { Task { await service.inspect() } }
+        Button("storage.compact.action".localized()) { Task { await service.compact() } }
+            .disabled((service.snapshot?.totalBytes ?? 0) == 0)
+            .accessibilityIdentifier("compactAnalyticsDatabaseButton")
+        Button("storage.data.clearAll".localized(), role: .destructive) {
+            requestClear(Set(AnalyticsStorageModule.allCases))
+        }
+        .disabled(service.snapshot == nil)
+        .accessibilityIdentifier("clearAnalyticsDataButton")
+    }
+
+    @ViewBuilder
+    private var operationFeedback: some View {
+        if service.isBusy {
+            ProgressView("storage.operation.running".localized()).controlSize(.small)
+        } else if let key = service.errorKey {
+            Label(key.localized(), systemImage: "exclamationmark.triangle")
+                .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+        } else if let key = service.messageKey {
+            let message = service.lastClearResult.map {
+                String(format: "storage.data.clearedModules".localized(),
+                       moduleNames(Set($0.deletedCounts.keys), includesLegacyUsage: ($0.deletedCounts[.clientUsage] ?? 0) > 0))
+            } ?? key.localized()
+            Label(message, systemImage: "checkmark.circle")
+                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
     private var dataManagementSection: some View {
         Section {
-            ForEach(AnalyticsStorageModule.allCases) { module in
+            ForEach(Self.displayedModules) { module in
                 HStack {
                     Label {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(module.titleKey.localized())
                                 .font(.body)
-                            Text(String(format: "storage.records.format".localized(), recordCount(module)))
+                            Text(recordSummary(module))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                            Text(("storage.module.scope." + module.rawValue).localized())
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     } icon: {
                         Image(systemName: module.iconName)
@@ -78,27 +106,14 @@ struct StorageDataScreen: View {
                     Spacer()
 
                     Button("storage.data.clearAction".localized(), role: .destructive) {
-                        pendingModules = [module]
-                        showsClearConfirmation = true
+                        requestClear([module])
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(service.isBusy || (service.snapshot?.recordCounts[module] ?? 0) == 0)
+                    .disabled(service.snapshot?.canClear(module) != true)
+                    .accessibilityIdentifier("clearAnalyticsModule.\(module.rawValue)")
                 }
             }
-
-            Button(role: .destructive) {
-                pendingModules = Set(AnalyticsStorageModule.allCases)
-                showsClearConfirmation = true
-            } label: {
-                HStack {
-                    Spacer()
-                    Text("storage.data.clearAll".localized())
-                    Spacer()
-                }
-            }
-            .accessibilityIdentifier("clearAnalyticsDataButton")
-            .disabled(service.isBusy || isAllModulesEmpty)
         } header: { Text("storage.data.title".localized()) }
           footer: { Text("storage.data.help".localized()) }
     }
@@ -124,35 +139,23 @@ struct StorageDataScreen: View {
                 .accessibilityIdentifier("clearAnalyticsCachesButton")
             }
 
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("storage.compact.title".localized())
-                        .font(.body)
-                    Text("storage.compact.subtitle".localized())
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                Spacer()
-
-                Button("storage.compact.action".localized()) {
-                    Task { await service.compact() }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .accessibilityIdentifier("compactAnalyticsDatabaseButton")
-            }
         } header: { Text("storage.maintenance.title".localized()) }
-          footer: { Text("storage.maintenance.help".localized()) }
     }
 
-    private var isAllModulesEmpty: Bool {
-        guard let snapshot = service.snapshot else { return false }
-        return snapshot.recordCounts.values.allSatisfy { $0 == 0 }
+    /// 全部和单项共用确认与事务入口，按钮所在区块不影响实际清理范围。
+    private func requestClear(_ modules: Set<AnalyticsStorageModule>) {
+        pendingModules = modules
+        showsClearConfirmation = true
     }
 
     private var selectedModuleNames: String {
-        let names = AnalyticsStorageModule.allCases.filter { pendingModules.contains($0) }
+        moduleNames(pendingModules, includesLegacyUsage: service.snapshot?.canClear(.clientUsage) == true)
+    }
+
+    private func moduleNames(_ modules: Set<AnalyticsStorageModule>, includesLegacyUsage: Bool) -> String {
+        let names = AnalyticsStorageModule.allCases.filter {
+            modules.contains($0) && ($0 != .clientUsage || includesLegacyUsage)
+        }
             .map { $0.titleKey.localized() }
         let formatter = ListFormatter()
         formatter.locale = locale
@@ -164,9 +167,13 @@ struct StorageDataScreen: View {
         return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
-    private func recordCount(_ module: AnalyticsStorageModule) -> String {
-        guard let snapshot = service.snapshot else { return "—" }
-        return (snapshot.recordCounts[module] ?? 0).formatted()
+    private func recordSummary(_ module: AnalyticsStorageModule) -> String {
+        guard let snapshot = service.snapshot else { return String(format: "storage.records.format".localized(), "—") }
+        let count = snapshot.recordCounts[module] ?? 0
+        // 可清除的扫描和索引数据不加入统计行数；在零行时说明清除按钮仍可用的原因。
+        let key = count == 0 && snapshot.modulesWithClearableData.contains(module)
+            ? "storage.records.withAuxiliaryData" : "storage.records.format"
+        return String(format: key.localized(), count.formatted())
     }
 }
 

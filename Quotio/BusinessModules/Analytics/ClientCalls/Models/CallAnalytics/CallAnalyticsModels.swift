@@ -183,6 +183,8 @@ public nonisolated struct CallAnalyticsSnapshot: Codable, Sendable {
     /// 日摘要首次进入 SQL 后固定统计时区，避免旅行或系统时区变化把同一历史重复归入新日桶。
     /// 旧归档没有时区证据时为 nil；首次采集后记录实际采用的时区，筛选使用同一口径。
     public let aggregationTimeZoneIdentifier: String?
+    /// 清除已提交且尚无下一次采集结果时，账本中的零是已知结果。旧归档没有此标志。
+    let isResetBaseline: Bool?
 
     public init(
         schemaVersion: Int = CallAnalyticsSnapshot.currentSchemaVersion,
@@ -193,7 +195,8 @@ public nonisolated struct CallAnalyticsSnapshot: Codable, Sendable {
         installedMCPServers: [InstalledItem],
         agentInvocations: [AgentInvocationCount] = [],
         sources: [CallSourceStatus],
-        aggregationTimeZoneIdentifier: String? = nil
+        aggregationTimeZoneIdentifier: String? = nil,
+        isResetBaseline: Bool? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.generatedAt = generatedAt
@@ -204,6 +207,7 @@ public nonisolated struct CallAnalyticsSnapshot: Codable, Sendable {
         self.agentInvocations = agentInvocations
         self.sources = sources
         self.aggregationTimeZoneIdentifier = aggregationTimeZoneIdentifier
+        self.isResetBaseline = isResetBaseline
     }
 
     public static let empty = CallAnalyticsSnapshot(
@@ -214,6 +218,11 @@ public nonisolated struct CallAnalyticsSnapshot: Codable, Sendable {
         installedMCPServers: [],
         agentInvocations: [],
         sources: []
+    )
+
+    static let cleared = CallAnalyticsSnapshot(
+        generatedAt: .distantPast, rangeKey: "all", entries: [], installedSkills: [],
+        installedMCPServers: [], sources: [], isResetBaseline: true
     )
 
     public var isEmpty: Bool { entries.isEmpty }

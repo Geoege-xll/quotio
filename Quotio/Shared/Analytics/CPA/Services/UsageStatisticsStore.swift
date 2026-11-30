@@ -27,6 +27,8 @@ final class UsageStatisticsStore {
     private(set) var hasCollectedData = false
     /// 修订号不随空队列心跳变化，页面据此合并查询；事件与日汇总已在同一事务提交。
     private(set) var statisticsRevision = 0
+    /// 只在清除 CPA 账本已提交后推进，使仍打开的页面立即撤下旧快照，常规采集继续合并刷新。
+    private(set) var statisticsResetRevision = 0
     private(set) var priceRevision = 0
     private(set) var state: UsageCollectionState = .stopped
     private(set) var isRefreshing = false
@@ -308,6 +310,7 @@ final class UsageStatisticsStore {
 
     func reloadAfterMaintenance() async throws {
         storageGeneration = UUID()
+        statisticsResetRevision &+= 1
         legacyTotals = nil
         hasMalformedRecords = false
         // 先失效界面；即使重读遇到磁盘故障，也不能让旧汇总继续作为删除后的有效统计。

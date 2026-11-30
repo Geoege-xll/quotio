@@ -116,6 +116,74 @@ final class AnalyticsMaintenanceLifecycleTests: XCTestCase {
         model.cancel()
     }
 
+    func testCPAClearInvalidatesDashboardUsageAndRoutingAndAcceptsNewRequests() async throws {
+        let directory = try root()
+        let databaseURL = directory.appendingPathComponent("analytics.sqlite")
+        let ledger = UsageLedger(databaseURL: databaseURL)
+        let usage = UsageStatisticsStore(ledger: ledger)
+        let dashboard = CPAUsageDashboardViewModel()
+        let routing = CPARoutingViewModel()
+        let now = Date()
+        func record(_ id: String, at timestamp: Date, tokens: Int) -> UsageRecord {
+            UsageRecord(timestamp: timestamp, provider: "fixture", model: id, requestID: id,
+                        latencyMilliseconds: 400, tokens: .init(input: tokens))
+        }
+        _ = try await ledger.ingest([record("before-clear", at: now, tokens: 123)], collectedAt: now)
+        await usage.restore()
+        let initialRevision = usage.statisticsResetRevision
+        var query = CPAUsageDashboardViewModel.Query(selection: .init(range: .all), dimension: .model,
+            metric: .tokens, limit: 8, active: true, resetRevision: initialRevision)
+        let initialLoad = await dashboard.load(query, store: usage, now: now)
+        XCTAssertTrue(initialLoad)
+        await routing.reload(store: usage, now: now)
+        let initialMetrics = await usage.queryRuntimeMetrics(now: now)
+        XCTAssertEqual(initialMetrics?.requests, 1)
+        XCTAssertEqual(dashboard.result(matching: query)?.summary.metrics.requests, 1)
+        XCTAssertEqual(routing.displayedEvents.map(\.model), ["before-clear"])
+
+        let coordinator = AnalyticsMaintenanceCoordinator()
+        coordinator.configure(clientUsage: ClientUsageViewModel(engine: ClientUsageEngine(databaseURL: databaseURL,
+            homeDirectory: directory.path, environment: [:])),
+            callAnalytics: CallAnalyticsViewModel(engine: CallAnalyticsEngine(homeDirectory: directory.path, environment: [:])),
+            usage: usage, store: StorageMaintenanceStore(databaseURL: databaseURL))
+        let service = try XCTUnwrap(coordinator.service)
+        await service.clearStatistics([.dashboard])
+        XCTAssertNil(service.errorKey)
+        XCTAssertEqual(usage.statisticsResetRevision, initialRevision + 1)
+
+        // 先核对旧报表在新代次立即失效，再通过三个页面各自使用的正常入口读取清除结果。
+        let staleLoad = await dashboard.load(query, store: usage, now: now)
+        XCTAssertFalse(staleLoad)
+        query.resetRevision = usage.statisticsResetRevision
+        XCTAssertNil(dashboard.result(matching: query))
+        routing.invalidateAfterStatisticsClear(revision: usage.statisticsResetRevision, now: now)
+        XCTAssertTrue(routing.displayedEvents.isEmpty)
+        XCTAssertTrue(routing.activities.isEmpty)
+        let emptyMetrics = await usage.queryRuntimeMetrics(now: now)
+        let clearedLoad = await dashboard.load(query, store: usage, now: now)
+        await routing.reload(store: usage, now: now)
+        XCTAssertEqual(emptyMetrics?.requests, 0)
+        XCTAssertTrue(clearedLoad)
+        XCTAssertEqual(dashboard.result(matching: query)?.summary.metrics.requests, 0)
+        XCTAssertTrue(routing.displayedEvents.isEmpty)
+
+        // 模拟清除后才出队的旧执行和同一批次的新执行；读取及统计仍使用原来的三条入口。
+        let after = Date().addingTimeInterval(1)
+        let resynced = try await ledger.ingest([
+            record("queued-before-clear", at: now, tokens: 81), record("after-clear", at: after, tokens: 7),
+        ], collectedAt: after)
+        XCTAssertEqual(resynced.totals.totalTokens, 7)
+        await usage.restore()
+        let nextMetrics = await usage.queryRuntimeMetrics(now: after)
+        let nextLoad = await dashboard.load(query, store: usage, now: after)
+        await routing.reload(store: usage, now: after)
+        XCTAssertEqual(nextMetrics?.requests, 1)
+        XCTAssertTrue(nextLoad)
+        XCTAssertEqual(dashboard.result(matching: query)?.summary.metrics.requests, 1)
+        XCTAssertEqual(routing.displayedEvents.map(\.model), ["after-clear"])
+        XCTAssertEqual(usage.statisticsResetRevision, initialRevision + 1)
+    }
+
     func testCallOnlyClearDoesNotRestoreOldSessionCalls() async throws {
         try await verifyCallReset(modules: [.callAnalytics])
     }
@@ -164,6 +232,9 @@ final class AnalyticsMaintenanceLifecycleTests: XCTestCase {
         XCTAssertEqual(service.messageKey, "storage.data.cleared")
         XCTAssertEqual(Set((try XCTUnwrap(service.lastClearResult)).deletedCounts.keys), modules)
         XCTAssertEqual(calls.report.totalCalls, 0)
+        // 清除回调完成时还没有重扫；已提交的空账本直接渲染为数字 0。
+        XCTAssertTrue(calls.report.canDisplayTotals)
+        XCTAssertFalse(calls.report.hasReadFailures)
         XCTAssertEqual(try Data(contentsOf: file), original)
 
         let archive = CallAnalyticsArchiveStore(homeDirectory: directory.path)

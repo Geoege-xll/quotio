@@ -4,14 +4,14 @@ import XCTest
 
 /// 通过 URLProtocol 制造停机、重试和挂起请求；所有凭据均为样本，不访问真实 CPA。
 final class ManagementAPIClientLifecycleTests: XCTestCase {
-    private func fixture(_ response: @escaping @Sendable (URLRequest, Int) -> LifecycleHTTPState.Response)
+    private func fixture(local: Bool = false, _ response: @escaping @Sendable (URLRequest, Int) -> LifecycleHTTPState.Response)
         -> (ManagementAPIClient, LifecycleHTTPState) {
-        let host = UUID().uuidString.lowercased() + ".invalid"
+        let host = local ? "localhost" : UUID().uuidString.lowercased() + ".invalid"
         let state = LifecycleHTTPState(response: response)
         LifecycleHTTPProtocol.register(state, host: host)
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [LifecycleHTTPProtocol.self]
-        let client = ManagementAPIClient(baseURL: "https://" + host + ManagementAPIClient.managementPath, authKey: "fixture", configuration: config)
+        let client = ManagementAPIClient(baseURL: (local ? "http://" : "https://") + host + ManagementAPIClient.managementPath, authKey: "fixture", configuration: config)
         addTeardownBlock {
             await client.invalidate()
             LifecycleHTTPProtocol.remove(host: host)
@@ -32,12 +32,12 @@ final class ManagementAPIClientLifecycleTests: XCTestCase {
     }
 
     func testInvalidationRejectsNormalQueueAndCatalogRequestsWithoutHTTP() async {
-        let (client, state) = fixture { _, _ in .reply("{}") }
+        let (client, state) = fixture(local: true) { _, _ in .reply("{}") }
         await client.invalidate()
         await client.invalidate()
         await assertCancelled { try await client.getDebug() }
         await assertCancelled { try await client.fetchUsageQueue() }
-        await assertCancelled { try await client.fetchModelAliasCatalog() }
+        await assertCancelled { try await client.fetchCurrentLocalModelCatalog(isCurrent: { true }) }
         XCTAssertEqual(state.requestCount, 0)
     }
 
@@ -138,12 +138,12 @@ final class ManagementAPIClientLifecycleTests: XCTestCase {
 
     func testCatalogSecondRequestAlsoCancelsWhenServiceStops() async {
         let started = expectation(description: "目录第二阶段已发出")
-        let (client, state) = fixture { request, _ in
+        let (client, state) = fixture(local: true) { request, _ in
             if request.url?.path == "/v8/management/config/access/api-keys" { return .reply(#"["fixture"]"#) }
             started.fulfill()
             return .hold
         }
-        let pending = Task { try await client.fetchModelAliasCatalog() }
+        let pending = Task { try await client.fetchCurrentLocalModelCatalog(isCurrent: { true }) }
         await fulfillment(of: [started], timeout: 5)
         await client.invalidate()
         await assertCancelled { try await pending.value }

@@ -20,6 +20,8 @@ nonisolated struct RawConfigOutput: Sendable {
 
     enum ConfigFormat: String, Sendable {
         case shellExport = "shell"
+        // 可复制的逐项变更清单，不是可执行命令或完整配置文件。
+        case review
         case toml = "toml"
         case json = "json"
         case yaml = "yaml"

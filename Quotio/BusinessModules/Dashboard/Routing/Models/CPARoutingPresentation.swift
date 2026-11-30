@@ -52,35 +52,117 @@ nonisolated struct CPARoutingActivity: Identifiable, Sendable {
 /// 三块卡片共用身份与状态规则；显示名称永远不参与身份匹配。
 /// 保留历史记录的 nil 语义：证据不足时明确未知，不按账号列表顺序补全。
 nonisolated enum CPARoutingPresentation {
-    static func account(for event: CPAUsageEvent, files: [AuthFile]) -> AuthFile? {
-        let files = AuthFileIdentity.deduplicated(files)
-        if let index = event.context.authIndexID {
-            // auth_index 是 CPA 执行身份，比邮箱更精确。索引无法匹配时可能账号已删除，
-            // 不能退回同邮箱或同平台的新账号，把历史请求错误归因给另一个凭据。
-            let matches = files.filter { file in
-                file.authIndex.map(CPAUsageContext.authIdentity) == index
-            }
-            return matches.count == 1 ? matches[0] : nil
-        }
-        guard let source = event.context.sourceID else { return nil }
-        let matches = files.filter { file in
-            guard provider(file.provider) == provider(event.provider) else { return false }
-            // source 的官方取值含账号、项目和邮箱；只接受当前目录中的唯一精确匹配。
-            // 不读取认证文件或 API 密钥，也不因“只有一个账号”而猜测。
-            return [file.email, file.account, file.quotaProjectID].compactMap { $0 }
-                .contains { CPAUsageContext.sourceIdentity($0) == source }
-        }
-        return matches.count == 1 ? matches[0] : nil
+    /// 路由页的今日边界和两处时间使用同一份本机时区，避免应用默认日历的时区与系统不同。
+    static var localCalendar: Calendar {
+        var calendar = Calendar.current
+        calendar.timeZone = .current
+        return calendar
     }
 
-    @MainActor static func accountName(for event: CPAUsageEvent, files: [AuthFile], hidden: Bool) -> String {
-        account(for: event, files: files)?.quotaDisplayName.masked(if: hidden)
-            ?? "routing.account.unknown".localizedStatic()
+    static func executionTime(_ date: Date, timeZone: TimeZone) -> String {
+        formatExecutionTime(date, timeZone: timeZone,
+            format: "\(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits):\(second: .twoDigits)")
+    }
+
+    static func executionTimeDetail(_ date: Date, timeZone: TimeZone) -> String {
+        let localDate = formatExecutionTime(date, timeZone: timeZone,
+            format: "\(year: .defaultDigits)-\(month: .twoDigits)-\(day: .twoDigits)")
+        // 用执行当时的 UTC 偏移显示夏令时，不能用当前偏移解释历史时刻。
+        let offset = timeZone.secondsFromGMT(for: date)
+        let hours = abs(offset) / 3_600
+        let minutes = abs(offset) / 60 % 60
+        let zone = String(format: "UTC%@%02d:%02d", offset < 0 ? "-" : "+", hours, minutes)
+        return "\(localDate) \(executionTime(date, timeZone: timeZone)) (\(zone))"
+    }
+
+    /// 固定数字、日期顺序与 24 小时口径，时区依然由本轮查询显式传入。
+    private static func formatExecutionTime(_ date: Date, timeZone: TimeZone, format: Date.FormatString) -> String {
+        date.formatted(Date.VerbatimFormatStyle(format: format, locale: Locale(identifier: "en_US_POSIX"),
+                                               timeZone: timeZone, calendar: Calendar(identifier: .gregorian)))
+    }
+
+    /// 事件可能来自旧会话；当前账号目录即使匹配索引也不能证明历史上游。
+    static let upstreamNameKey = "routing.value.unknown"
+
+    /// CPA 的 OpenAI 兼容执行记录含 Quotio 写入组名的 UUID。只按该完整标记关联账号管理条目，
+    /// 同模型或同名服务商仍独立。历史记录只有在对应条目仍存在时才可使用其当前名称。
+    static func upstreamProvider(for event: CPAUsageEvent, providers: [CustomProvider]) -> CustomProvider? {
+        guard event.provider.lowercased().hasPrefix("openai-compatible-"), event.context.credentialKind != .oauth,
+              let id = CustomProviderService.v8ReportedOwnerID(in: event.provider),
+              let provider = providers.first(where: { $0.id == id }),
+              !provider.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return provider
+    }
+
+    static func upstreamProviderName(for event: CPAUsageEvent, providers: [CustomProvider]) -> String {
+        upstreamProviderName(upstreamProvider(for: event, providers: providers))
+    }
+
+    static func upstreamProviderName(_ provider: CustomProvider?) -> String {
+        provider?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? "routing.provider.unconfirmed".localizedStatic()
+    }
+
+    /// auth_index 对应本次上游执行的凭据。apiKeyID 则属于调用方，不能用它来标记上游 Key。
+    static func upstreamAccountName(for event: CPAUsageEvent, accounts: [AuthFile], hidden: Bool) -> String {
+        let unconfirmed = "routing.credential.accountUnconfirmed".localizedStatic()
+        guard let index = event.context.authIndexID, !index.isEmpty else { return unconfirmed }
+        let identifier = CPAUsageContext.keyDisplayIdentifier(index)
+        switch event.context.credentialKind {
+        case .apiKey:
+            return String(format: "routing.credential.keyIdentifier".localizedStatic(), identifier)
+        case .oauth:
+            let matches = accounts.filter { account in
+                guard account.accountType?.lowercased() == "oauth", let rawIndex = account.authIndex else { return false }
+                return CPAUsageContext.authIdentity(rawIndex) == index
+            }
+            guard matches.count == 1, let account = matches.first else { return unconfirmed }
+            // 同一索引的文件可能被替换。有事件来源证据时一并比对，避免套用当前账号名称到旧执行。
+            if let source = event.context.sourceID {
+                let identities = [account.email, account.account, account.quotaProjectID]
+                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                guard identities.contains(where: { CPAUsageContext.sourceIdentity($0) == source }) else { return unconfirmed }
+            }
+            if hidden {
+                return String(format: "routing.credential.accountIdentifier".localizedStatic(), identifier)
+            }
+            let name = account.quotaDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { return unconfirmed }
+            // 同名 OAuth 账号仍能区分，编号不会随目录排序或删除变化。
+            let sharesName = accounts.contains {
+                $0.accountType?.lowercased() == "oauth" && $0.authIndex != account.authIndex && $0.quotaDisplayName == name
+            }
+            return sharesName ? "\(name) \(identifier)" : name
+        case nil:
+            return unconfirmed
+        }
+    }
+
+    /// 同名执行器可由 API Key 或 OAuth 使用。只解释事件自己的 auth_type，不根据当前账号推断历史。
+    static func upstreamCredentialKey(for event: CPAUsageEvent) -> String {
+        switch event.context.credentialKind {
+        case .apiKey: "routing.credential.apiKey"
+        case .oauth: "routing.credential.oauth"
+        case nil: upstreamNameKey
+        }
+    }
+
+    static func recordedModel(for event: CPAUsageEvent) -> String {
+        event.model.isEmpty ? "routing.value.unknown".localizedStatic() : event.model
+    }
+
+    /// 路由族是技术遥测，不表示 OAuth、厂商或特定账号。
+    static func executionFamily(for event: CPAUsageEvent) -> String {
+        let provider = event.provider.lowercased()
+        if provider == "openai-compatibility" || provider.hasPrefix("openai-compatible-") {
+            // 详情只展示协议家族，运行时附加的组名和 UUID 仍留在原事件用于归属和拓扑身份。
+            return "provider.family.openaiCompatibility".localizedStatic()
+        }
+        return event.provider.isEmpty ? "routing.value.unknown".localizedStatic() : event.provider
     }
 
     static func sourceID(for event: CPAUsageEvent) -> String {
-        // 后四位可能碰撞，不能用 ****1234 作为节点主键。客户端分类只是展示证据，
-        // 同一访问密钥被不同已识别客户端使用时也应分别显示来源节点。
+        // 节点用完整稳定摘要，不用展示用短标识。相同凭据的不同客户端仍分别显示。
         (event.context.client ?? "unknown") + ":" + (event.context.apiKeyID ?? "unknown-key")
     }
 
@@ -91,7 +173,7 @@ nonisolated enum CPARoutingPresentation {
 
     static func sourceName(for event: CPAUsageEvent, hidden: Bool) -> String {
         let client = event.context.client
-        let key = hidden ? nil : event.context.apiKeyLabel
+        let key = hidden ? nil : event.context.apiKeyID.map(CPAUsageContext.keyDisplayIdentifier)
         if let client { return key.map { client + " · " + $0 } ?? client }
         let title = "routing.source.accessKey".localizedStatic()
         return key.map { title + " " + $0 } ?? "routing.source.unknown".localizedStatic()
@@ -141,13 +223,5 @@ nonisolated enum CPARoutingPresentation {
             return Color(hex: "238636") ?? .green
         }
         return Color.accentColor
-    }
-
-    private static func provider(_ value: String) -> String {
-        switch value.lowercased() {
-        case "anthropic": "claude"
-        case "copilot": "github-copilot"
-        default: value.lowercased()
-        }
     }
 }

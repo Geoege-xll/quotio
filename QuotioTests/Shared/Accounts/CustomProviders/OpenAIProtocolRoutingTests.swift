@@ -477,35 +477,52 @@ final class OpenAIProtocolRoutingTests: XCTestCase {
         XCTAssertEqual(targets[0]["priority"] as? Int, 99)
     }
 
-    private func runtimeProbe(_ data: Data) throws -> [String: Any] {
+    private enum XCTUnwrapError: Error { case missingIsolatedRuntime }
+
+    private struct RecoveryFixture: Decodable {
+        let before: String
+        let patch: String
+        let after: String
+    }
+
+    private func runtimeProbe(_ data: Data) throws -> (output: [String: Any], recovery: RecoveryFixture?) {
         let binary = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/Quotio/proxy/upstream/v8.0.47/CLIProxyAPI")
+            .appendingPathComponent("Library/Application Support/Quotio/proxy/upstream/v8.1.8/CLIProxyAPI")
         guard FileManager.default.isExecutableFile(atPath: binary.path),
               FileManager.default.isExecutableFile(atPath: "/usr/bin/sandbox-exec") else {
-            throw XCTSkip("需要本机 CPA 8.0.47 和 loopback 隔离工具才能验证真实转换")
+            throw XCTUnwrapError.missingIsolatedRuntime
         }
         let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Support/CPA/openai_protocol_gateway.py")
-        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".json")
+        let scratch = try XCTUnwrap(ProcessInfo.processInfo.environment["QUOTIO_CPA_FIXTURE_ROOT"],
+                                    "必须指定本任务已授权的隔离目录")
+        let path = URL(fileURLWithPath: scratch, isDirectory: true).appendingPathComponent(UUID().uuidString + ".json")
+        let receipt = path.appendingPathExtension("recovery")
+        defer {
+            try? FileManager.default.removeItem(at: path)
+            try? FileManager.default.removeItem(at: receipt)
+        }
         try data.write(to: path)
-        defer { try? FileManager.default.removeItem(at: path) }
         let process = Process(), pipe = Pipe(), errors = Pipe()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        process.arguments = [fixture.path, binary.path, path.path]
+        process.arguments = ["-I", fixture.path, binary.path, path.path, scratch]
         process.standardOutput = pipe; process.standardError = errors
         try process.run()
         let output = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         let error = String(data: errors.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
         XCTAssertEqual(process.terminationStatus, 0, error)
-        return try XCTUnwrap(JSONSerialization.jsonObject(with: output) as? [String: Any])
+        let report = try XCTUnwrap(JSONSerialization.jsonObject(with: output) as? [String: Any])
+        let recovery = FileManager.default.fileExists(atPath: receipt.path)
+            ? try JSONDecoder().decode(RecoveryFixture.self, from: Data(contentsOf: receipt)) : nil
+        return (report, recovery)
     }
 
     func testGeneratedProtocolReachesResponsesWithRealCPAForBothStreamingModes() throws {
         let p = provider()
         let yaml = aliasConfig(p).replacingOccurrences(of: ", {api-key: manual-fixture}", with: "")
         let data = try JSONSerialization.data(withJSONObject: fullPatch(yaml, provider: p))
-        let object = try runtimeProbe(data)
+        let object = try runtimeProbe(data).output
         let results = try XCTUnwrap(object["results"] as? [[String: Any]])
         XCTAssertEqual(results.count, 6)
         XCTAssertTrue(results.allSatisfy { $0["status"] as? Int == 200 && $0["content_ok"] as? Bool == true })
@@ -524,17 +541,122 @@ final class OpenAIProtocolRoutingTests: XCTestCase {
         // 本轮明确等待官方修复内核。仅记录实测能力，不把固定默认值伪装成原样透传，
         // 也不写一个永远要求预算丢失的断言；未来官方修复后此夹具仍可验证其它转换契约。
         print("CPA output budget observations (messages/chat/responses):", requests.map { $0["max_output_tokens"] ?? NSNull() })
+        let observations = try XCTUnwrap(object["observations"] as? [String: Any])
+        let usage = try XCTUnwrap(observations["usage"] as? [String: Int])
+        XCTAssertGreaterThanOrEqual(usage["successful"] ?? 0, 6)
+        // 有些 CPA 版本不在队列记录凭据类型，记录覆盖度以区分真实上报与合成显示用例。
+        print("CPA synthetic credential metadata:", usage["has_auth_type"] ?? 0, "/", usage["count"] ?? 0)
+        let errors = try XCTUnwrap(observations["error_paths"] as? [String: Int])
+        // 只输出隔离进程的计数与状态，不输出凭据标识或原始事件。
+        print("CPA synthetic retry/failure aggregates:", errors)
+        XCTAssertGreaterThanOrEqual(errors["transient_upstream_attempts"] ?? 0, 1)
+    }
+
+    func testOwnershipJournalReopensAndOnlyRecoversExactCommittedGroup() throws {
+        let p = provider(url: "https://third-party.invalid/deployment/v1")
+        let before = """
+        config-version: 8
+        server: {port: 8317}
+        management: {secret-key: fixture}
+        api-keys:
+          openai-compatibility: []
+          claude:
+            - name: Fixture manual GLM
+              keys: [{api-key: fixture-manual}]
+              models: [{name: fixture-glm-bare}, {name: fixture/manual-glm}]
+        """
+        let update = try fullPatch(before, provider: p)
+        var after = try XCTUnwrap(try Yams.load(yaml: before) as? [String: Any])
+        var families = try XCTUnwrap(after["api-keys"] as? [String: Any])
+        families.merge(try XCTUnwrap(update["api-keys"] as? [String: Any])) { _, new in new }
+        after["api-keys"] = families
+        let patch = try JSONSerialization.data(withJSONObject: update)
+        try verifyRecovery(.init(before: before, patch: String(decoding: patch, as: UTF8.self),
+                                 after: Yams.dump(object: after)), provider: p)
+    }
+
+    /// 重放写前、请求和写后三份快照；本地归属只写入专用偏好域。真实 CPA 用例也复用此检查。
+    private func verifyRecovery(_ fixture: RecoveryFixture, provider: CustomProvider) throws {
+        let before = Data(fixture.before.utf8), patch = Data(fixture.patch.utf8), after = Data(fixture.after.utf8)
+        let family = "openai-compatibility"
+        let persisted = try XCTUnwrap(try Yams.load(yaml: fixture.after) as? [String: Any])
+        let families = try XCTUnwrap(persisted["api-keys"] as? [String: Any])
+        let groups = try XCTUnwrap(families[family] as? [[String: Any]])
+        var local = provider
+        local.baseURL = try XCTUnwrap(groups.first?["base-url"] as? String)
+        let suite = "quotio.cpa-recovery.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let writer = CustomProviderService(defaults: defaults)
+        writer.addProvider(local)
+        let pending = try XCTUnwrap(writer.makeV8PendingSync(source: before, patch: patch, providers: [local]))
+        XCTAssertEqual(try pending.match(source: before), .before)
+        XCTAssertEqual(try pending.match(source: after), .after)
+        try writer.stageV8ProviderSync(source: before, patch: patch, providers: [local])
+        // 写未落盘时不认领，且取消暂存后可以从新快照开始一次明确同步。
+        try writer.reconcileV8ProviderSync(source: before)
+        try writer.stageV8ProviderSync(source: before, patch: patch, providers: [local])
+
+        var changed = groups, duplicateKey = groups
+        changed[0]["priority"] = 1234
+        let keys = try XCTUnwrap(groups.first?["keys"] as? [[String: Any]])
+        duplicateKey[0]["keys"] = keys + keys
+        var ambiguousFamilies = [changed, groups + groups, duplicateKey].map { modified in
+            families.merging([family: modified]) { _, latest in latest }
+        }
+        ambiguousFamilies.append(families.merging(["xai": groups]) { _, latest in latest })
+        for externalFamilies in ambiguousFamilies {
+            var external = persisted
+            external["api-keys"] = externalFamilies
+            let externalBytes = try JSONSerialization.data(withJSONObject: external)
+            let reopened = CustomProviderService(defaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+            XCTAssertEqual(try pending.match(source: externalBytes), .ambiguous)
+            XCTAssertThrowsError(try reopened.reconcileV8ProviderSync(source: externalBytes)) {
+                guard case ManagementAPIClient.ProviderConfigError.conflict = $0 else {
+                    return XCTFail("歧义必须保留待对账记录并阻止写入")
+                }
+            }
+        }
+        let reopened = CustomProviderService(defaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+        try reopened.reconcileV8ProviderSync(source: after)
+        // 新服务实例从暂存状态恢复；相同本地设置不产生另一份 PATCH，也不意味着 CPA 接受了任何新写入。
+        XCTAssertNil(try reopened.makeV8ProviderPatch(source: after))
+        reopened.deleteProvider(id: local.id)
+        let deletion = try XCTUnwrap(reopened.makeV8ProviderPatch(source: after))
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: deletion) as? [String: Any])
+        let changedFamilies = try XCTUnwrap(payload["api-keys"] as? [String: Any])
+        XCTAssertEqual((changedFamilies[family] as? [[String: Any]])?.count, 0)
+        XCTAssertNil(changedFamilies["claude"], "删除只触及精确恢复的归属，未知来源的 GLM 组不应进入补丁")
     }
 
     func testThirdPartyAutomaticChatKeepsDeploymentPrefixAndOutputBudgetsWithRealCPA() throws {
         let p = provider(url: "https://third-party.invalid/deployment/v1")
         let data = try JSONSerialization.data(withJSONObject: fullPatch(empty, provider: p))
-        let object = try runtimeProbe(data)
+        let probe = try runtimeProbe(data)
+        let object = probe.output
+        let keyless = try XCTUnwrap((object["observations"] as? [String: Any])?["keyless"] as? [String: Any])
+        print("CPA fixture keyless observations:", keyless)
+        try verifyRecovery(try XCTUnwrap(probe.recovery), provider: p)
         let results = try XCTUnwrap(object["results"] as? [[String: Any]])
         XCTAssertEqual(results.count, 4)
         XCTAssertTrue(results.allSatisfy { $0["status"] as? Int == 200 && $0["content_ok"] as? Bool == true })
         let requests = try XCTUnwrap(object["requests"] as? [[String: Any]])
         XCTAssertEqual(requests.count, 4)
+        let observations = try XCTUnwrap(object["observations"] as? [String: Any])
+        let usage = try XCTUnwrap(observations["usage"] as? [String: Int])
+        XCTAssertEqual(usage["matches_managed_group"], results.count, "运行时用量记录应携带 Quotio 注册组的 UUID")
+        let conditional = try XCTUnwrap(observations["conditional"] as? [String: Any])
+        XCTAssertEqual(conditional["external_status"] as? Int, 200)
+        XCTAssertEqual(conditional["stale_status"] as? Int, 412)
+        XCTAssertEqual(conditional["fresh_status"] as? Int, 200)
+        // /credentials 不包含这类 API Key 时，只确认公开目录变化，不将其当作凭据快照。
+        XCTAssertEqual(conditional["credential_directory_has_match"] as? Bool, false)
+        for key in ["exact_tag", "stale_preserved_external_bytes", "accepted_tag_matches_saved_bytes",
+                    "runtime_catalog_removal_observed", "manual_models_before_and_after", "external_strategy_preserved",
+                    "restart_preserved_catalog_and_strategy"] {
+            XCTAssertEqual(conditional[key] as? Bool, true, key)
+        }
+        XCTAssertEqual(usage["successful"], results.count, "独立进程应记录四次成功执行")
         for (index, request) in requests.enumerated() {
             XCTAssertEqual(request["path"] as? String, "/deployment/v1/chat/completions")
             XCTAssertEqual(request["uses_fixture_key"] as? Bool, true)

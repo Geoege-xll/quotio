@@ -26,14 +26,14 @@ final class AnalyticsMaintenanceCoordinator {
                 // 删除已经提交后，任何一个模块读取失败都不能阻断其他模块清除旧缓存。
                 // 每个 reload 先发布空状态并释放缓存；全部尝试完成后才交由服务报告首个错误和恢复采集。
                 var firstError: Error?
+                if modules.contains(.dashboard) {
+                    do { try await usage.reloadAfterMaintenance() } catch { firstError = error }
+                }
                 if modules.contains(.clientUsage) {
-                    do { try await clientUsage.reloadAfterMaintenance() } catch { firstError = error }
+                    do { try await clientUsage.reloadAfterMaintenance() } catch { firstError = firstError ?? error }
                 }
                 if modules.contains(.callAnalytics) {
                     do { try await callAnalytics.reloadAfterMaintenance() } catch { firstError = firstError ?? error }
-                }
-                if modules.contains(.dashboard) {
-                    do { try await usage.reloadAfterMaintenance() } catch { firstError = firstError ?? error }
                 }
                 if modules.contains(.quotaHistory) { history?.invalidateAfterMaintenance() }
                 if let firstError { throw firstError }

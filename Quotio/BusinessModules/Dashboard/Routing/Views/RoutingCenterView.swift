@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 /// 保留舞台、最近执行解释、执行列表三张卡片，由这一层统一读取数据与配置。
@@ -17,15 +18,25 @@ struct RoutingCenterView: View {
     var body: some View {
         RoutingCenterCards()
         .environment(routing)
+        .onChange(of: store.statisticsResetRevision) { _, revision in
+            routing.invalidateAfterStatisticsClear(revision: revision)
+        }
         // task(id:) 自动取消旧修订的读取，模型再检查查询代次，防止较慢结果倒灌。
         .task(id: store.statisticsRevision) { await reload() }
         .task(id: clientID) { await routing.reloadConfiguration(client: activeClient) }
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange).receive(on: RunLoop.main)) { _ in
+            // 即使没有新请求，也立刻用新的本机时区重算今日范围；仍复用同一次本地查询。
+            Task { await reload() }
+        }
         .task {
             // 空队列心跳不会改变修订号；独立检查自然日，确保午夜无新请求也能失效。
             // 该循环只在跨日时查库，常规时刻不增加 SQL 扫描或队列消费。
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(30)) } catch { return }
-                if routing.snapshot.start != Calendar.current.startOfDay(for: .now) { await reload() }
+                let calendar = CPARoutingPresentation.localCalendar
+                if routing.timeZone != calendar.timeZone || routing.snapshot.start != calendar.startOfDay(for: .now) {
+                    await reload(calendar: calendar)
+                }
             }
         }
         .onChange(of: scenePhase) { _, phase in
@@ -37,8 +48,8 @@ struct RoutingCenterView: View {
         }
     }
 
-    private func reload() async {
-        await routing.reload { now in try await store.queryRoutingSnapshot(now: now) }
+    private func reload(calendar: Calendar = CPARoutingPresentation.localCalendar) async {
+        await routing.reload(store: store, calendar: calendar)
     }
 }
 

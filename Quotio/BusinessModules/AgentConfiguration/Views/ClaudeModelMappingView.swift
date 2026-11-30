@@ -119,6 +119,7 @@ struct ClaudeModelMappingView: View {
                 availableModels: viewModel.currentModelCandidates,
                 isFetchingModels: viewModel.isFetchingModels,
                 onRefresh: { Task { await viewModel.loadModels(forceRefresh: true, sessionID: configurationSessionID) } },
+                catalogStatus: viewModel.modelCatalogStatus,
                 slotModels: requestModels,
                 aliases: aliases,
                 showsHeader: false,
@@ -126,7 +127,8 @@ struct ClaudeModelMappingView: View {
             )
             .frame(minWidth: 0, maxWidth: .infinity)
 
-            contextIndicator(resolvedConfiguration?.claudeDefaultUses1MContext ?? false)
+            contextIndicator(resolvedConfiguration?.claudeDefaultUses1MContext ?? false,
+                             selector: resolvedConfiguration?.claudeDefaultModelSelector ?? "")
                 .frame(width: 44).frame(minHeight: 34)
 
         }
@@ -174,12 +176,13 @@ struct ClaudeModelMappingView: View {
                         availableModels: viewModel.currentModelCandidates,
                         isFetchingModels: viewModel.isFetchingModels,
                         onRefresh: { Task { await viewModel.loadModels(forceRefresh: true, sessionID: configurationSessionID) } },
+                        catalogStatus: viewModel.modelCatalogStatus,
                         aliases: aliases, showsHeader: false, isCompact: true,
                         allowsRoleSelection: false, selectionLabelKey: "agents.modelMapping.requestModel"
                     )
                     .frame(minWidth: 0, maxWidth: .infinity)
 
-                    contextIndicator(uses1MContext(for: slot))
+                    contextIndicator(uses1MContext(for: slot), selector: requestModel(for: slot))
                         .frame(width: 44, height: 34)
 
                 }
@@ -187,12 +190,33 @@ struct ClaudeModelMappingView: View {
         }
     }
 
-    /// 只读标识消费与配置生成相同的上下文结果；“自动”表示交给 CLI，不暗示模型只有 200K。
-    private func contextIndicator(_ uses1M: Bool) -> some View {
-        Text(uses1M ? "1M" : "agents.claudeMenu.contextAutomatic".localized())
+    /// 保留原上下文列和显式 1M 标记。目录容量只作参考提示，不推导 [1m] 或写入窗口配置。
+    private func contextIndicator(_ uses1M: Bool, selector: String) -> some View {
+        let report = resolvedConfiguration.flatMap {
+            ClaudeConfigurationPlan.gatewayContextReport(for: selector, configuration: $0,
+                                                         catalog: viewModel.claudeCompatibilityModels)
+        }
+        let label: String
+        let detail: String
+        switch report {
+        case .reported(let tokens):
+            // CPA 的 Claude 协议可能用 200K 缺省值，不把它当作已知上游容量在列中展示。
+            let key = tokens == 200_000 ? "agents.claude.scoped.contextReported200K" : "agents.claude.scoped.contextReported"
+            detail = String(format: key.localized(), tokens.formatted())
+            label = tokens == 200_000 ? "agents.claudeMenu.contextAutomatic".localized()
+                : tokens.formatted(.number.notation(.compactName))
+        case .unknown, .notListed:
+            label = "agents.claudeMenu.contextAutomatic".localized()
+            detail = "agents.claude.scoped.contextUnknown".localized()
+        case nil:
+            label = "agents.claudeMenu.contextAutomatic".localized()
+            detail = "agents.claudeMenu.contextInfo".localized()
+        }
+        return Text(uses1M ? "1M" : label)
             .font(.system(size: 10, weight: .medium))
             .foregroundStyle(uses1M ? QuotioTheme.Colors.claudeOrange : .secondary)
-            .help("agents.claudeMenu.contextInfo".localized())
+            .help(detail)
+            .accessibilityHint(detail)
             .accessibilityIdentifier("claudeContextReadOnly")
     }
 

@@ -257,10 +257,13 @@ nonisolated final class CallAnalyticsArchiveStore {
                 eventCount: Int(sqlite3_column_int64(statement, 2)), filesScanned: Int(sqlite3_column_int64(statement, 3)),
                 errorCode: Self.optionalText(statement, 4))
         }
+        // 清除提交后重开页面或应用，也可从持久边界恢复已确认的零；不把真实采集错误标成零。
+        let isResetBaseline = try generatedAt == .distantPast && entries.isEmpty && statuses.isEmpty && lastReset() != nil
         return CallAnalyticsSnapshot(generatedAt: generatedAt, rangeKey: "all", entries: entries,
             installedSkills: inventory.filter { $0.kind == "skill" }.map(\.item),
             installedMCPServers: inventory.filter { $0.kind == "mcp" }.map(\.item), agentInvocations: invocations, sources: statuses,
-            aggregationTimeZoneIdentifier: try database.scalarText("SELECT aggregation_timezone FROM call_meta WHERE id=1"))
+            aggregationTimeZoneIdentifier: try database.scalarText("SELECT aggregation_timezone FROM call_meta WHERE id=1"),
+            isResetBaseline: isResetBaseline ? true : nil)
     }
 
     /// 复合主键显式区分 nil 与空字符串，不依赖 SQLite 对 NULL 唯一约束的特殊行为。

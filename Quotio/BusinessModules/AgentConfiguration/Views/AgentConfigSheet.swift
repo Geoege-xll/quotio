@@ -28,7 +28,17 @@ struct AgentConfigSheet: View {
     
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
-    @State private var previewConfig: AgentConfigResult?
+    @State private var previewOutput: PreviewOutput?
+    private struct PreviewOutput {
+        let input: PreviewInput
+        let result: AgentConfigResult
+    }
+
+    /// 带输入比对后才允许展示和复制；旧结果在新草稿等待生成时也不可见。
+    private var previewConfig: AgentConfigResult? {
+        guard let previewOutput, previewOutput.input == previewInput else { return nil }
+        return previewOutput.result
+    }
     /// 快速编辑名称或排序会连续触发预览；取消旧任务并丢弃其结果，避免旧 JSON 回写到新表单。
     @State private var previewTask: Task<Void, Never>?
     @State private var aliasStore = CPAModelAliasesViewModel()
@@ -44,7 +54,7 @@ struct AgentConfigSheet: View {
         let sessionID: UUID
     }
     private var previewInput: PreviewInput? {
-        guard isManualMode, !viewModel.isLoadingConfiguration,
+        guard isManualMode, viewModel.selectedSetupMode == .proxy, !viewModel.isLoadingConfiguration,
               viewModel.isCurrentConfigurationSession(configurationSessionID),
               let configuration = viewModel.currentConfiguration else { return nil }
         return PreviewInput(configuration: configuration,
@@ -97,18 +107,11 @@ struct AgentConfigSheet: View {
             // 首次仍允许独立读取配置规则；加载中已有快照不重复取数，关闭页面由 SwiftUI 取消。
             guard viewModel.isCurrentConfigurationSession(configurationSessionID),
                   viewModel.currentModelCatalogRevision != nil || aliasStore.aliases.isEmpty else { return }
-            await aliasStore.load(client: viewModel.quotaViewModel?.apiClient)
+            await aliasStore.load(host: viewModel.usesCPAModelService ? viewModel.quotaViewModel : nil)
         }
-        .sheet(isPresented: $showModelAliases, onDismiss: {
-            // 关闭管理窗口后读取 CPA 最新目录，保留用户尚未保存的槽位和默认模型选择。
-            Task {
-                guard viewModel.isCurrentConfigurationSession(configurationSessionID) else { return }
-                await viewModel.loadModels(forceRefresh: true, sessionID: configurationSessionID)
-                guard viewModel.isCurrentConfigurationSession(configurationSessionID) else { return }
-                await aliasStore.load(client: viewModel.quotaViewModel?.apiClient)
-            }
-        }) {
-            CPAModelAliasManagerSheet(store: aliasStore, client: viewModel.quotaViewModel?.apiClient)
+        .sheet(isPresented: $showModelAliases) {
+            // 实际接受配置时由原目录宿主刷新；只关闭管理页不会重读独立端点或影响已选槽位。
+            CPAModelAliasManagerSheet(store: aliasStore, host: viewModel.quotaViewModel)
         }
         .onAppear {
             viewModel.resetSheetState(sessionID: configurationSessionID)
@@ -117,7 +120,7 @@ struct AgentConfigSheet: View {
             if input != nil { generatePreview() }
             else {
                 previewTask?.cancel()
-                previewConfig = nil
+                previewOutput = nil
             }
         }
         .onDisappear { previewTask?.cancel() }
@@ -130,12 +133,13 @@ struct AgentConfigSheet: View {
     
     private func generatePreview() {
         previewTask?.cancel()
-        guard let input = previewInput else { previewConfig = nil; return }
+        previewOutput = nil
+        guard let input = previewInput else { return }
         previewTask = Task {
             let result = await viewModel.generatePreviewConfig(sessionID: configurationSessionID)
             // 输入变化时即使旧服务不响应取消，也不能让旧 FORCE／1M／上下文结果覆盖当前预览。
             guard !Task.isCancelled, previewInput == input else { return }
-            previewConfig = result
+            previewOutput = result.map { PreviewOutput(input: input, result: $0) }
         }
     }
     
@@ -194,7 +198,6 @@ struct AgentConfigSheet: View {
             
             // Only show proxy-specific options when in proxy mode
             if viewModel.selectedSetupMode == .proxy {
-                // Claude Code 场景下移除冗余的连接信息（本地代理地址与掩码密钥）
                 if agent != .claudeCode {
                     connectionInfoSection
                 }
@@ -229,6 +232,7 @@ struct AgentConfigSheet: View {
                             availableModels: viewModel.currentModelCandidates,
                             isFetchingModels: viewModel.isFetchingModels,
                             onRefresh: { Task { await viewModel.loadModels(forceRefresh: true, sessionID: configurationSessionID) } },
+                            catalogStatus: viewModel.modelCatalogStatus,
                             aliases: serviceAliases,
                             showsHeader: false
                         )
@@ -238,12 +242,9 @@ struct AgentConfigSheet: View {
 
                 if agent == .claudeCode {
                     ClaudeModelMappingView(viewModel: viewModel, configurationSessionID: configurationSessionID, aliases: serviceAliases, onManageAliases: { showModelAliases = true }, onOneMillionChange: {})
-                    if let plan = viewModel.claudeCompatibilityPlan {
-                        ClaudeCompatibilityNotice(plan: plan)
-                    }
-                    // 菜单预览属于角色配置的直接核对入口，独立于高级参数；沿用原组件的折叠与分段状态。
-                    // 继续读取同一份纯值计划，不新增目录请求、配置副本或后台任务。
+                    if let plan = viewModel.claudeCompatibilityPlan { ClaudeCompatibilityNotice(plan: plan) }
                     if let configuration = viewModel.currentConfiguration {
+                        // 沿用原 /model 预览，已有追加菜单仍按保存的条目与原生选项显示。
                         ClaudeModelPanelPreview(configuration: configuration, availableModels: viewModel.claudeCompatibilityModels,
                                                 configurationPlan: viewModel.claudeCompatibilityPlan)
                             .quotioInsetCard()
@@ -251,9 +252,7 @@ struct AgentConfigSheet: View {
                     ClaudeAdvancedSettingsSection(viewModel: viewModel, onSettingsChange: {})
                 }
 
-                if isManualMode {
-                    manualPreviewSection
-                }
+                if isManualMode { manualPreviewSection }
 
                 if let validation = viewModel.configurationValidationMessage {
                     Label(validation, systemImage: "exclamationmark.triangle")
@@ -298,8 +297,7 @@ struct AgentConfigSheet: View {
                         setup: setup,
                         isSelected: viewModel.selectedSetupMode == setup,
                         action: {
-                            viewModel.selectedSetupMode = setup
-                            viewModel.currentConfiguration?.setupMode = setup
+                            viewModel.updateConfigurationSetup(setup)
                         }
                     )
                 }
@@ -410,7 +408,7 @@ struct AgentConfigSheet: View {
                 .font(.caption).foregroundStyle(.secondary)
         }
 
-        // 失败／空目录仅提示，不替换模型槽；刷新入口与手动输入继续使用原选择器。
+        // 只在原状态行提示目录读取问题；正常状态沿用选择器里的刷新入口。
         if let message = viewModel.modelLoadMessage {
             HStack(alignment: .center, spacing: 8) {
                 Label(message, systemImage: "info.circle")
@@ -512,6 +510,7 @@ struct AgentConfigSheet: View {
                 Text("agents.rawConfigs".localized())
                     .font(.subheadline)
                     .fontWeight(.medium)
+                    .accessibilityAddTraits(.isHeader)
 
                 Spacer()
 
@@ -833,9 +832,7 @@ struct AgentConfigSheet: View {
                         } else {
                             Image(systemName: viewModel.configurationMode == .automatic ? "gearshape.2" : "square.and.arrow.down")
                         }
-                        // 保存入口统一显示“应用”。备份、目录核对和旧配置兼容仍在原保存事务内部完成，
-                        // 不因磁盘是否带有受管菜单标记而要求用户理解或执行额外的迁移操作。
-                        Text(viewModel.configurationMode == .automatic ? "agents.apply".localized() : "agents.saveConfig".localized())
+                        Text((isManualMode ? "agents.saveConfig" : "agents.apply").localized())
                     }
                 }
                 .buttonStyle(.quotioPrimaryCapsule)
@@ -1338,7 +1335,7 @@ private struct RawConfigView: View {
                 
                 Spacer()
                 
-                Text(config.format.rawValue.uppercased())
+                Text(config.format == .review ? "agents.claude.scoped.reviewLabel".localized() : config.format.rawValue.uppercased())
                     .font(.caption2)
                     .fontWeight(.medium)
                     .padding(.horizontal, 6)
@@ -1355,7 +1352,12 @@ private struct RawConfigView: View {
                 .accessibilityLabel("action.copy".localized())
                 .help("action.copy".localized())
             }
-            
+
+            if config.format == .review {
+                Text(config.instructions)
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+
             ScrollView {
                 Text(config.content)
                     .font(.system(size: 11, design: .monospaced))
@@ -1461,6 +1463,7 @@ struct CodexModelConfigSection: View {
                         availableModels: viewModel.currentModelCandidates,
                         isFetchingModels: viewModel.isFetchingModels,
                         onRefresh: { Task { await viewModel.loadModels(forceRefresh: true, sessionID: configurationSessionID) } },
+                        catalogStatus: viewModel.modelCatalogStatus,
                         aliases: aliases,
                         showsHeader: false
                     )

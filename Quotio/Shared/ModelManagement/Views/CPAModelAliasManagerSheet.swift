@@ -3,7 +3,7 @@ import SwiftUI
 /// 高级设置与 agent 弹窗使用同一个管理界面，所有操作直接作用于 CPA 配置。
 struct CPAModelAliasManagerSheet: View {
     @Bindable var store: CPAModelAliasesViewModel
-    let client: ManagementAPIClient?
+    let host: QuotaViewModel?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @State private var sourceID = ""
@@ -34,6 +34,13 @@ struct CPAModelAliasManagerSheet: View {
                     errorBanner(error)
                 }
 
+                if let status = store.status {
+                    Label(status.message, systemImage: status == .observed ? "checkmark.circle" : "clock")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
                 if !store.unavailableChannels.isEmpty {
                     partialCatalogBanner
                 }
@@ -51,7 +58,7 @@ struct CPAModelAliasManagerSheet: View {
         .frame(width: 780, height: 650)
         .background(QuotioTheme.Colors.cardBackground(for: colorScheme))
         .interactiveDismissDisabled(store.isSaving)
-        .task { await store.load(client: client) }
+        .task { await store.load(host: host) }
         .onChange(of: sourceID) { effort = ""; suggestAlias() }
         .onChange(of: effort) { suggestAlias() }
         .confirmationDialog(
@@ -97,7 +104,7 @@ struct CPAModelAliasManagerSheet: View {
             Spacer()
 
             Button {
-                Task { await store.load(client: client) }
+                Task { await store.load(host: host) }
             } label: {
                 if store.isLoading {
                     SmallProgressView()
@@ -254,7 +261,7 @@ struct CPAModelAliasManagerSheet: View {
                     }
                 }
                 .buttonStyle(.quotioPrimaryCapsule)
-                .disabled(busy || source == nil || alias.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(!store.canWrite || source == nil || alias.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
         .disabled(busy)
@@ -429,7 +436,7 @@ struct CPAModelAliasManagerSheet: View {
             QuotioCircularIconButton(systemImage: "trash", tint: .red, backgroundTint: .red) {
                 pendingDelete = entry
             }
-            .disabled(busy)
+            .disabled(!store.canWrite)
             .accessibilityLabel("action.delete".localized() + " " + entry.alias)
         }
         .padding(.horizontal, 14)

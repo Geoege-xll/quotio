@@ -79,14 +79,35 @@ nonisolated struct ClaudeConfigurationPlan: Sendable {
     private let modelIDs: Set<String>
     private let catalog: [AvailableModel]
 
+    enum GatewayContextReport: Equatable {
+        case notListed, unknown, reported(Int)
+    }
+
+    /// 按最终字面 wire ID 精确匹配，仅提供只读来源信息。重复记录有冲突或缺少容量时不任选一个值。
+    /// 即便报告 200000 或 1000000，也不能证明上游容量，更不能改变本次写入的选择器。
+    static func gatewayContextReport(for selector: String, configuration: AgentConfiguration,
+                                     catalog: [AvailableModel]) -> GatewayContextReport? {
+        guard let reference = configuration.resolvedClaudeReference(selector), reference.isLiteral else { return nil }
+        let matches = catalog.filter { $0.id == reference.base }
+        guard !matches.isEmpty else { return .notListed }
+        let values = Set(matches.map(\.contextWindow))
+        guard values.count == 1, let tokens = values.first ?? nil, tokens > 0 else { return .unknown }
+        return .reported(tokens)
+    }
+
     init(configuration requestedConfiguration: AgentConfiguration, availableModels: [AvailableModel],
          legacy: ClaudeLegacyModelReferences = .init()) {
-        let configuration = requestedConfiguration.withClaudeCatalogContext(availableModels)
+        // 网关目录报告不等于上游窗口能力。交互写入使用用户声明的窗口，不从报告自动钉住 1M。
+        let configuration = requestedConfiguration.claudeWrites == nil
+            ? requestedConfiguration.withClaudeCatalogContext(availableModels) : requestedConfiguration
         self.configuration = configuration
         self.legacy = legacy
         // 只采用目录原始 id，不采用 name/展示归属，也不按相似型号、大小写或供应商名猜测。
         catalog = availableModels
         modelIDs = Set(availableModels.map(\.id))
+        // 交互草稿已经持有实际磁盘选择器或显式编辑。不能再进入历史迁移的二次窗口投影、
+        // 菜单格式化或账号归属规则；旧无意图调用继续完整执行原计划。
+        if configuration.claudeWrites != nil { return }
 
         for slot in configuration.configuredClaudeSlots {
             guard let model = configuration.modelSlots[slot] else { continue }
@@ -175,7 +196,9 @@ nonisolated struct ClaudeConfigurationPlan: Sendable {
             }.joined(separator: ";")
         }
         // 旧前缀先按当前目录迁移，再匹配精确 ID 的容量；否则槽位漏识别而追加项识别为 1M。
-        self.configuration = self.configuration.withClaudeCatalogContext(availableModels)
+        if requestedConfiguration.claudeWrites == nil {
+            self.configuration = self.configuration.withClaudeCatalogContext(availableModels)
+        }
         if configuration.claudeCatalogManaged { applyCatalogPolicy() }
         requiresJSONUpdate = configuration.claudeCatalogManaged || self.legacy != legacy
             || self.configuration.claudeModelPicker.options.map(\.model) != configuration.claudeModelPicker.options.map(\.model)
@@ -193,7 +216,8 @@ nonisolated struct ClaudeConfigurationPlan: Sendable {
         // 角色／特殊指令不参与网关旧前缀迁移；完整目录身份优先，合法 prefix/model 不做截断。
         // 保留原始选择与确认 wire ID 是两件事：目录只有 prefix/model[1m] 时先保留它，
         // 随后的严格校验仍会拒绝缺失的 prefix/model，不能改猜为另一条无前缀型号。
-        guard parsed.isLiteral, !modelIDs.contains(selector), !modelIDs.contains(parsed.base) else { return selector }
+        guard configuration.claudeWrites == nil, parsed.isLiteral,
+              !modelIDs.contains(selector), !modelIDs.contains(parsed.base) else { return selector }
         let parts = parsed.base.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
         guard parts.count == 2, ["codex", "antigravity", "zhipu"].contains(String(parts[0])) else { return selector }
         let target = String(parts[1])

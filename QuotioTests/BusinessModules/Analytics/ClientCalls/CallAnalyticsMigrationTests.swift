@@ -336,6 +336,9 @@ final class CallAnalyticsMigrationTests: XCTestCase {
         let refreshed = try await engine.refresh()
         XCTAssertEqual(cached.generatedAt, .distantPast)
         XCTAssertEqual(cached.totalCalls, 0)
+        XCTAssertTrue(CallAnalyticsReport(snapshot: cached, lowerDay: nil, upperDay: nil,
+                                          source: .claude, kind: nil).canDisplayTotals)
+        XCTAssertNil(refreshed.isResetBaseline, "重扫后恢复按真实来源状态展示")
         XCTAssertEqual(refreshed.totalCalls, 0)
         XCTAssertTrue(refreshed.agentInvocations.isEmpty)
         XCTAssertEqual(refreshed.sources.first { $0.source == .claude }?.filesScanned, 1)

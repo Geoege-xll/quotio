@@ -43,6 +43,53 @@ final class ClaudeMenuLifecycleConsistencyTests: XCTestCase {
         XCTAssertEqual(result?.success, true, result?.error ?? "未进入受管同步")
     }
 
+    func testPublishedMenuOnlyChangesUneditedOwnedRowsWithCurrentSourcePermission() async throws {
+        let (file, service, config) = try fixture()
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let source = try XCTUnwrap(ClaudePublishedMenu.source(url: config.proxyURL, token: config.apiKey, apiKey: nil))
+        let removed = ["model": "glm-removed", "label": "GLM"]
+        let untouched = ["model": "edited-row", "label": "Original label"]
+        let edited: [String: Any] = ["model": "edited-row", "label": "User label", "future": ["keep": true]]
+        let manual: [String: Any] = ["model": "manual-id", "label": "Manual", "future": 42]
+        let env = ["ANTHROPIC_BASE_URL": config.proxyURL, "ANTHROPIC_AUTH_TOKEN": config.apiKey,
+                   "ANTHROPIC_MODEL": "forced", "ANTHROPIC_DEFAULT_OPUS_MODEL": "role", "CLAUDE_CODE_SUBAGENT_MODEL": "worker"]
+        let input = ClaudePublishedMenu.recording(in: ["model": "default", "env": env,
+            "future": true, "modelPicker": ["replaceBuiltInOptions": true, "future": "flag", "options": [manual, removed, edited]]],
+            source: source, rows: ["glm-removed": try ClaudePublishedMenu.fingerprint(removed),
+                                   "edited-row": try ClaudePublishedMenu.fingerprint(untouched)])
+        let before = try JSONSerialization.data(withJSONObject: input)
+        try before.write(to: file)
+        let catalog: [AvailableModel] = [.init(id: "gemini-new", name: "Gemini fixture", provider: "fixture", isDefault: false)]
+        let revoked = ClaudeCatalogCommitAuthorization()
+        revoked.invalidate()
+        let wrongSource = await service.synchronizePublishedClaudeMenu(source: "other", models: catalog,
+                                                                      authorization: .init())
+        let empty = await service.synchronizePublishedClaudeMenu(source: source, models: [], authorization: .init())
+        let late = await service.synchronizePublishedClaudeMenu(source: source, models: catalog, authorization: revoked)
+        XCTAssertNil(wrongSource)
+        XCTAssertNil(empty)
+        XCTAssertNil(late)
+        XCTAssertEqual(try Data(contentsOf: file), before)
+        let backupsBefore = await service.listBackups(agent: .claudeCode)
+        XCTAssertTrue(backupsBefore.isEmpty)
+
+        let result = await service.synchronizePublishedClaudeMenu(source: source, models: catalog, authorization: .init())
+        XCTAssertEqual(result?.success, true, result?.error ?? "未写入获准目录")
+        let disk = try object(file)
+        let menu = try XCTUnwrap(disk["modelPicker"] as? [String: Any])
+        let rows = try XCTUnwrap(menu["options"] as? [[String: Any]])
+        XCTAssertEqual(rows.compactMap { $0["model"] as? String }, ["manual-id", "edited-row", "gemini-new"])
+        XCTAssertEqual(rows[0] as NSDictionary, manual as NSDictionary)
+        XCTAssertEqual(rows[1] as NSDictionary, edited as NSDictionary)
+        XCTAssertEqual(menu["replaceBuiltInOptions"] as? Bool, true)
+        XCTAssertEqual(menu["future"] as? String, "flag")
+        XCTAssertEqual(disk["model"] as? String, "default")
+        XCTAssertEqual(disk["env"] as? [String: String], env)
+        XCTAssertEqual(disk["future"] as? Bool, true)
+        let backups = await service.listBackups(agent: .claudeCode)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: XCTUnwrap(backups.first).path)), before)
+    }
+
     func testGeneratedNamePoolAndAutomaticContextFollowCatalogAfterDiskRoundTrip() async throws {
         let (file, service, config) = try fixture()
         let first = try await service.generateConfiguration(agent: .claudeCode, config: config, mode: .automatic,

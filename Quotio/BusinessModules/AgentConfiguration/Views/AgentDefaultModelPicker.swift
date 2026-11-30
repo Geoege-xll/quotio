@@ -9,6 +9,7 @@ struct AgentDefaultModelPicker: View {
     let availableModels: [AvailableModel]
     let isFetchingModels: Bool
     let onRefresh: () -> Void
+    var catalogStatus: AgentModelCatalogStatus = .unconfirmed
     var slotModels: [ModelSlot: String] = [:]
     var aliases: [CPAModelAlias] = []
     var showsHeader: Bool = true
@@ -18,9 +19,11 @@ struct AgentDefaultModelPicker: View {
     /// 默认模型、菜单和子代理仍允许角色引用，并可以使用各自的无障碍标签。
     var allowsRoleSelection = true
     var selectionLabelKey = "agents.defaultModel"
+    var usesExplicitClaudeContextEntry = false
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var isPresented = false
+    @FocusState private var pickerFocused: Bool
     @State private var search = ""
     @State private var selectedCategory: PickerCategory = .all
 
@@ -52,7 +55,8 @@ struct AgentDefaultModelPicker: View {
 
     private var candidatePolicy: AgentModelCandidatePolicy {
         AgentModelCandidatePolicy(agent: agent, models: availableModels, aliases: aliases,
-                                  selectedModel: selectedModel, allowsRoleSelection: allowsRoleSelection, slotModels: slotModels)
+                                  selectedModel: selectedModel, allowsRoleSelection: allowsRoleSelection, slotModels: slotModels,
+                                  usesExplicitClaudeContextEntry: usesExplicitClaudeContextEntry)
     }
 
     private var selectedSlot: ModelSlot? {
@@ -64,6 +68,9 @@ struct AgentDefaultModelPicker: View {
     }
 
     private func model(for slot: ModelSlot) -> String {
+        if usesExplicitClaudeContextEntry, slotModels[slot]?.isEmpty != false {
+            return "agents.claude.scoped.contextCLI".localized()
+        }
         // 新增的 Fable 是可选映射：未指定目标时说明由 CLI 解析，不能展示硬编码的官方模型 ID。
         // 这里仅改变选择器的只读说明；提交给 Binding 的值仍是原来的角色标识 fable。
         if slot == .fable, slotModels[slot]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
@@ -76,9 +83,10 @@ struct AgentDefaultModelPicker: View {
     private var requestModel: String {
         if let selectedSlot {
             let target = model(for: selectedSlot)
-            // 显式 role[1m] 只覆盖本次选择；说明也应带上它，不能只读角色自身的开关。
-            return AgentConfiguration.normalizedClaudeModelID(selectedModel).uses1M
-                ? AgentConfiguration.normalizedClaudeModelID(target).base + "[1m]" : target
+            // 显式 role[1m] 只覆盖本次选择；未配置目标时保留选择器，不能给本地化说明附加后缀。
+            guard AgentConfiguration.normalizedClaudeModelID(selectedModel).uses1M else { return target }
+            if usesExplicitClaudeContextEntry, candidatePolicy.resolvedTarget(for: selectedSlot) == nil { return selectedModel }
+            return AgentConfiguration.normalizedClaudeModelID(target).base + "[1m]"
         }
         if selectedModel.isEmpty {
             return "agents.pi.selectModel".localized()
@@ -375,15 +383,25 @@ struct AgentDefaultModelPicker: View {
                 )
             }
             .buttonStyle(.plain)
+            .focused($pickerFocused)
+            // 独立的外圈提示键盘焦点，不把弹出层已打开的边框当作焦点状态。
+            .overlay {
+                if pickerFocused {
+                    Capsule().strokeBorder(Color.accentColor, lineWidth: 2)
+                        .padding(-3)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
             .accessibilityLabel(selectionLabelKey.localized())
             .accessibilityValue(title)
             .accessibilityIdentifier("agentDefaultModelPicker")
             .help(requestModel)
             .popover(isPresented: $isPresented, arrowEdge: .bottom) { modelPopover }
 
-            if candidatePolicy.hasUnconfirmedSelection, !isFetchingModels {
-                // 警告附在当前值旁，不能只藏在弹层中；刷新失败、空目录和旧型号均不自动改写选择。
-                Label("agents.models.unconfirmed".localized(), systemImage: "exclamationmark.triangle")
+            if let warning = candidatePolicy.selectionWarning(in: catalogStatus) {
+                // 警告贴近原值；失败不能证明旧值失效，成功目录才有此证据。
+                Label(warning.localized(), systemImage: "exclamationmark.triangle")
                     .font(.caption2).foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -547,13 +565,13 @@ struct AgentDefaultModelPicker: View {
     private var modelContentList: some View {
         ScrollView(.vertical, showsIndicators: true) {
             LazyVStack(alignment: .leading, spacing: 3) {
-                if candidatePolicy.hasUnconfirmedSelection, selectedSlot == nil,
+                if let warning = candidatePolicy.selectionWarning(in: catalogStatus), selectedSlot == nil,
                    search.isEmpty || selectedModel.localizedCaseInsensitiveContains(search) {
                     // 当前旧值独立呈现，只允许保留原选择，不把它混入服务商分组中的实时候选。
                     sectionHeader("agents.models.currentConfiguration".localized(), count: 1)
                     VStack(alignment: .leading, spacing: 3) {
                         Text(verbatim: selectedModel).font(.callout.monospaced()).textSelection(.enabled)
-                        Text("agents.models.unconfirmed".localized()).font(.caption).foregroundStyle(.orange)
+                        Text(warning.localized()).font(.caption).foregroundStyle(.orange)
                     }
                     .padding(10)
                 }
@@ -572,7 +590,11 @@ struct AgentDefaultModelPicker: View {
                     otherCategoryContent
                 }
 
-                if isContentEmpty && !canAddCustomModel {
+                if let status = catalogStatus.messageKey {
+                    Text(status.localized())
+                        .font(.callout).foregroundStyle(.secondary)
+                        .padding(10)
+                } else if isContentEmpty && !canAddCustomModel {
                     emptyStateView
                 }
             }
@@ -704,8 +726,8 @@ struct AgentDefaultModelPicker: View {
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
-                    if candidatePolicy.isUnconfirmedTarget(for: slot) {
-                        Text("agents.models.unconfirmed".localized())
+                    if let warning = candidatePolicy.targetWarning(for: slot, in: catalogStatus) {
+                        Text(warning.localized())
                             .font(.caption2).foregroundStyle(.orange)
                     }
                 }

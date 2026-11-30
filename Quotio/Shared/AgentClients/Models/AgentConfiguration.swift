@@ -61,6 +61,16 @@ nonisolated struct AgentConfiguration: Codable, Equatable, Sendable {
     /// 新配置页明确接管目录菜单；旧 Codable／服务调用缺省为 false，保留原兼容路径。
     /// 该选项只存在原草稿中，磁盘归属由菜单版本标记识别，不增加状态宿主。
     var claudeCatalogManaged = false
+    /// 仅供当前配置会话在预览与应用之间传递授权范围，不进入历史 Codable 草稿。
+    var claudeWrites: Set<ClaudeConfigurationWrite>? = nil
+    /// 已存在的 x-api-key 仅用于当前网关，不写入 Codable 草稿，也不当作 Bearer token。
+    var claudeGatewayAPIKey: String? = nil
+    /// 探测不执行密钥助手或复用自定义请求头。更换端点时不能默默把它们转送到新来源。
+    var claudeHasExternalAuthentication = false
+    /// 打开表单时的原始菜单对象；只有显式追加或替换时才用于对比，避免覆盖其他进程的新菜单。
+    var claudeMenuBaseline: Data? = nil
+    /// 首次绑定 CPA 的显式菜单发布，不复用旧的全配置接管标记，也不进入历史草稿。
+    var claudePublishCPAMenu = false
     var claudeSubagentModel: String?
     /// 保留 CLI 环境变量的原始字符串，避免普通保存把外部配置的值统一改成 "1"。
     /// nil 表示未声明；空字符串明确关闭强制覆盖，可覆盖旧 Shell 中遗留的开启值。

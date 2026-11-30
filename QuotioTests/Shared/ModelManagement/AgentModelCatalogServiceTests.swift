@@ -21,6 +21,64 @@ final class AgentModelCatalogServiceTests: XCTestCase {
         return ("https://" + host + "/v1", session, state)
     }
 
+    func testClaudeGatewaySendsOnlyReadOnlyDirectoryRequestAndAcceptsEmpty() async throws {
+        let http = fixture { request, _ in
+            XCTAssertEqual(request.httpMethod, "GET")
+            XCTAssertEqual(request.url?.path, "/tenant/v1/models")
+            XCTAssertEqual(request.url?.query, "limit=1000")
+            XCTAssertEqual(request.timeoutInterval, 3)
+            XCTAssertNil(request.httpBody)
+            XCTAssertEqual(request.value(forHTTPHeaderField: "anthropic-version"), "2023-06-01")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer fixture-token")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "x-api-key"), "fixture-api-key")
+            return .reply(#"{"data":[],"has_more":false}"#)
+        }
+        let selection = try await AgentModelCatalogService.fetchClaudeGatewaySelection(
+            baseURL: http.url.replacingOccurrences(of: "/v1", with: "/tenant/"), token: "fixture-token",
+            apiKey: "fixture-api-key", session: http.session)
+        XCTAssertTrue(selection.catalog.isEmpty)
+        XCTAssertEqual(http.state.requestCount, 1)
+    }
+
+    func testClaudeErrorsDoNotExposeUpstreamOrTreatPartialListAsAbsence() async throws {
+        let http = fixture { request, index in
+            XCTAssertNil(request.value(forHTTPHeaderField: "x-api-key"))
+            switch index {
+            case 1: return .replyStatus(#"{"error":{"message":"fixture-token"}}"#, 401)
+            case 2: return .reply(#"{"data":[],"has_more":true}"#)
+            case 3: return .reply(#"{"data":[{"id":" "}]}"#)
+            default: return .reply("not-json")
+            }
+        }
+        for _ in 0..<4 {
+            do {
+                _ = try await AgentModelCatalogService.fetchClaudeGatewaySelection(
+                    baseURL: http.url, token: "fixture-token", session: http.session)
+                XCTFail("失败或不完整目录不能证明所选模型已经删除")
+            } catch { XCTAssertEqual((error as? URLError)?.code, .badServerResponse) }
+        }
+        do {
+            _ = try await AgentModelCatalogService.fetchClaudeGatewaySelection(baseURL: http.url, session: http.session)
+            XCTFail("独立网关不允许无凭据探测或登录回退")
+        } catch { XCTAssertEqual((error as? URLError)?.code, .badServerResponse) }
+        XCTAssertEqual(http.state.requestCount, 4)
+    }
+
+    func testConfirmedKeylessBrowsingUsesOnlyLoopbackDirectory() async throws {
+        // 仅复用原夹具的随机端口 HTTP 部分；不启动真实 CLI/CPA。
+        let gateway = try ClaudeLoopbackGateway(acceptedModels: ["fixture-keyless"])
+        defer { gateway.stop() }
+        let endpoint = try XCTUnwrap(ModelCatalogClient.modelsURL(baseURL: gateway.url + "/v1"))
+        let listed = try await AgentModelCatalogService.fetchConfirmedKeylessClaudeBrowsingSelection(url: endpoint)
+        XCTAssertEqual(listed.catalog.map(\.id), ["fixture-keyless"])
+        XCTAssertTrue(gateway.requests.isEmpty, "浏览目录不进入网关的推理路径")
+        let unrelated = try XCTUnwrap(URL(string: "http://independent.invalid/v1/models"))
+        do {
+            _ = try await AgentModelCatalogService.fetchConfirmedKeylessClaudeBrowsingSelection(url: unrelated)
+            XCTFail("无密钥浏览不能发往独立网关")
+        } catch { XCTAssertEqual((error as? URLError)?.code, .badURL) }
+    }
+
     func testLiveCatalogAndConnectionKeepRequestContractAndRawOrder() async throws {
         let http = fixture { request, _ in
             XCTAssertEqual(request.httpMethod, "GET")

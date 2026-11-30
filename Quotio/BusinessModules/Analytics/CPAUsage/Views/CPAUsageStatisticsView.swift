@@ -39,11 +39,13 @@ struct CPADashboardCommonFilters: View {
     @Binding var selection: CPAUsageSelection
     /// 切换筛选时查询模型会暂时清空 result；保留最近一次选项，防止提供商胶囊闪失。
     /// 这里只缓存显示项，不新增统计查询或磁盘存储，也不恢复过期结果中的数值。
-    @State private var recentOptions: CPAUsageEventPage?
+    @State private var recentOptions: (revision: Int, page: CPAUsageEventPage)?
 
     var body: some View {
         @Bindable var controls = model
-        CPAUsageFilterCard(selection: $selection, options: model.result?.summary ?? recentOptions,
+        let revision = store.statisticsResetRevision
+        let currentOptions = model.result(forResetRevision: revision)?.summary
+        CPAUsageFilterCard(selection: $selection, options: currentOptions ?? (recentOptions?.revision == revision ? recentOptions?.page : nil),
                            dimension: $controls.dimension, metric: $controls.metric,
                            isAvailable: store.legacyTotals == nil,
                            loadOptions: { try await store.queryFilterOptions() }) { draft in
@@ -55,13 +57,14 @@ struct CPADashboardCommonFilters: View {
                 controls.metric = draft.metric
             }
         }
-        .onChange(of: optionsIdentity, initial: true) {
-            if let options = model.result?.summary { recentOptions = options }
+        .onChange(of: revision) { recentOptions = nil }
+        .onChange(of: optionsIdentity(currentOptions), initial: true) {
+            if let currentOptions { recentOptions = (revision, currentOptions) }
         }
     }
 
-    private var optionsIdentity: [[CPAUsageFilterChoice]]? {
-        guard let options = model.result?.summary else { return nil }
+    private func optionsIdentity(_ options: CPAUsageEventPage?) -> [[CPAUsageFilterChoice]]? {
+        guard let options else { return nil }
         return [options.providers, options.models, options.sources, options.apiKeys].map { values in
             values.map { CPAUsageFilterChoice(id: $0.id, title: $0.title) }
         }
@@ -86,7 +89,7 @@ private struct CPAUsageDashboardContent: View {
     private var query: CPAUsageDashboardViewModel.Query {
         .init(selection: selection, dimension: model.dimension, metric: model.metric,
               limit: isCompact ? 1 : limit, active: isActive && scenePhase == .active,
-              refreshRevision: model.refreshRevision)
+              refreshRevision: model.refreshRevision, resetRevision: store.statisticsResetRevision)
     }
 
     var body: some View {

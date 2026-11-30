@@ -27,6 +27,8 @@ final class QuotaViewModel {
             // 同步撤销模型 VM 已排入配置 actor 的旧许可。不能只在 await 返回后检查 client，
             // 否则 stopProxy／模式切换可能先结束会话，旧目录随后仍在磁盘生效。
             invalidateAgentModelSource()
+            // 仪表盘的已显示结果和在途令牌也属于原管理客户端，不留给替换后的会话。
+            modelCatalog.reset()
         }
     }
     
@@ -280,7 +282,7 @@ final class QuotaViewModel {
         persistAccountSnapshot()
     }
     /// 仪表盘与统计页共享同一个队列消费者，历史快照随应用生命周期恢复。
-    let usageMonitor = UsageStatisticsStore()
+    let usageMonitor: UsageStatisticsStore
     var apiKeys: [String] = []
     var isLoading = false
     private(set) var refreshingProviders: Set<AIProvider> = []
@@ -325,11 +327,15 @@ final class QuotaViewModel {
         return vm
     }
 
-    /// 账号可用性变更只携带本次刷新上下文，不增加状态或 Task；两个目录仍由各自原宿主提交。
+    /// 账号与别名变更都使用本次刷新上下文；没有账号回执的调用仍只读。
+    @ObservationIgnored private var accountModelRefreshRevision = UUID()
     struct AccountModelCatalogRefresh {
         let source: RefreshContext
+        let client: ManagementAPIClient?
         let configuration: AgentSetupViewModel.AccountModelReload?
         let refreshVisibleCatalog: Bool
+        let revision: UUID
+        let clientKeys: [String]
     }
 
     func invalidateModelsAfterCPAAccountChange(source: RefreshContext) -> AccountModelCatalogRefresh? {
@@ -337,28 +343,29 @@ final class QuotaViewModel {
         var endpoints = [proxyManager.baseURL]
         if let tunnel = TunnelManager.shared.tunnelState.publicURL { endpoints.append(tunnel) }
         let configuration = _agentSetupViewModel?.invalidateModelsForAccountChange(serviceBaseURLs: endpoints)
-        let wasLoaded = modelCatalog.hasCompletedFetch || modelCatalog.isLoading
-        // 先废弃旧目录 requestID；账号刷新期间迟到的目录不能再次被当成当前模型。
-        // 懒加载 VM 未创建、目录从未显示时不创建新宿主，页面首次出现仍由原加载入口读取。
+        // 第一次失效虽会清空结果，但并发的第二笔回执仍需为同一目录安排刷新。
+        // 原会话标识只记录实际尝试过加载的目录，不让从未打开目录的会话发起额外查询。
+        let wasLoaded = source.proxyRunning && modelCatalogSessionID == source.sessionID
         if wasLoaded { modelCatalog.reset() }
-        return AccountModelCatalogRefresh(source: source, configuration: configuration, refreshVisibleCatalog: wasLoaded)
+        accountModelRefreshRevision = UUID()
+        return AccountModelCatalogRefresh(source: source, client: apiClient, configuration: configuration,
+                                          refreshVisibleCatalog: wasLoaded, revision: accountModelRefreshRevision,
+                                          clientKeys: apiKeys)
     }
 
+    /// 账号与别名变更只刷新 CPA 目录和配置页候选，终端配置由用户在配置页点击应用时保存。
     func refreshModelsAfterCPAAccountChange(_ refresh: AccountModelCatalogRefresh?) async {
-        guard let refresh, canUseRefreshSource(refresh.source) else { return }
+        guard let refresh else { return }
+        func isCurrent() -> Bool {
+            canUseRefreshSource(refresh.source) && apiClient === refresh.client
+                && accountModelRefreshRevision == refresh.revision && apiKeys == refresh.clientKeys
+        }
+        guard isCurrent() else { return }
         if let configuration = refresh.configuration {
             await _agentSetupViewModel?.reloadModelsAfterAccountChange(configuration)
         }
-        guard canUseRefreshSource(refresh.source) else { return }
+        guard isCurrent() else { return }
         if refresh.refreshVisibleCatalog { await refreshDashboardModels() }
-        guard canUseRefreshSource(refresh.source) else { return }
-        var endpoints = [proxyManager.baseURL]
-        if let tunnel = TunnelManager.shared.tunnelState.publicURL { endpoints.append(tunnel) }
-        // 使用原懒加载所有者；只有磁盘已接管的 Claude 配置才取目录，不增加持久 Task。
-        let failure = await agentSetupViewModel.synchronizeManagedClaudeCatalog(serviceBaseURLs: endpoints) { [weak self] in
-            self?.canUseRefreshSource(refresh.source) == true
-        }
-        if canUseRefreshSource(refresh.source), let failure { errorMessage = failure }
     }
 
     /// 生命周期扩展通过原宿主失效已存在的配置 VM，不触发懒加载，也不扩大原私有存储权限。
@@ -501,7 +508,9 @@ final class QuotaViewModel {
          refreshSettings: RefreshSettingsManager = .shared,
          warmupSettings: WarmupSettingsManager = .shared,
          notificationManager: NotificationManager = .shared,
-         accountSnapshotDefaults: UserDefaults? = nil) {
+         accountSnapshotDefaults: UserDefaults? = nil,
+         usageMonitor: UsageStatisticsStore = UsageStatisticsStore(),
+         proxyManager: CLIProxyManager = .shared) {
         self.cpaDirectory = CPAAccountDirectoryState(snapshotDefaults: accountSnapshotDefaults)
         self.notificationManager = notificationManager
         self.warmupSettings = warmupSettings
@@ -510,7 +519,9 @@ final class QuotaViewModel {
         self.refreshSettings = refreshSettings
         self.monitorCoordinator = monitorCoordinator
         self.directAuthService = directAuthService
-        self.proxyManager = CLIProxyManager.shared
+        // 原生页面回归可共用隔离账本和代理状态；生产仍由本实例唯一持有默认队列消费者。
+        self.usageMonitor = usageMonitor
+        self.proxyManager = proxyManager
         // 原生页面渲染回归只需离线快照。显式关闭后台服务后，不恢复真实用量、
         // 不读取用户 IDE 缓存、不注册刷新／预热回调；正常应用默认完整启动原有服务。
         if startsBackgroundServices { loadPersistedIDEQuotas() }
@@ -825,24 +836,29 @@ final class QuotaViewModel {
     /// 模型目录的 requestID、运行会话与私有状态写入继续集中在主类；展示扩展不接管加载或提交。
     func refreshDashboardModels() async {
         let session = proxyManager.runtimeSessionID
-        if modelCatalogSessionID != session || !proxyManager.proxyStatus.running {
+        guard proxyManager.proxyStatus.running else {
             modelCatalog.reset()
-            modelCatalogSessionID = session
+            modelCatalogSessionID = nil
+            return
         }
-        guard proxyManager.proxyStatus.running else { return }
+        if modelCatalogSessionID != session { modelCatalog.reset() }
+        modelCatalogSessionID = session
         let request = modelCatalog.beginLoading()
+        let source = refreshContext()
+        let client = apiClient
+        let endpoint = ModelCatalogClient.modelsURL(baseURL: proxyManager.baseURL + "/v1")
         do {
-            let loader = DashboardModelCatalogLoader.local(
-                baseURL: proxyManager.baseURL,
-                managementKey: proxyManager.managementKey
-            )
-            let entries = try await loader.load()
-            guard !Task.isCancelled, proxyManager.proxyStatus.running,
-                  proxyManager.runtimeSessionID == session else { return }
+            guard let client, let endpoint else { throw ModelCatalogError.proxyUnavailable }
+            let entries = try await client.fetchCurrentLocalModelCatalog { @MainActor [weak self] in
+                guard let self else { return false }
+                return self.apiClient === client && self.canUseRefreshSource(source)
+                    && self.proxyManager.isCurrentLocalCatalog(endpoint, session: session)
+                    && client.isBound(to: ManagementAPIClient.managementURL(for: self.proxyManager.baseURL))
+            }
+            guard canUseRefreshSource(source), apiClient === client else { return }
             modelCatalog.complete(entries: entries, fetchedAt: Date(), requestID: request)
         } catch {
-            guard !Task.isCancelled, proxyManager.proxyStatus.running,
-                  proxyManager.runtimeSessionID == session else { return }
+            guard canUseRefreshSource(source), apiClient === client else { return }
             modelCatalog.fail(requestID: request)
         }
     }

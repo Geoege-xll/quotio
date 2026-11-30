@@ -13,7 +13,9 @@ extension ManagementAPIClient: CPARoutingConfigurationClient {}
 /// 独占 CPA 消费式队列；此模型没有任何 fetchUsageQueue 或配置写入入口。
 @MainActor @Observable
 final class CPARoutingViewModel {
-    private(set) var snapshot = CPARoutingSnapshot.empty(now: .now)
+    private(set) var snapshot = CPARoutingSnapshot.empty(now: .now, calendar: CPARoutingPresentation.localCalendar)
+    /// 始终与已发布快照匹配，查询期间继续以旧时区解释旧列表。
+    private(set) var timeZone = CPARoutingPresentation.localCalendar.timeZone
     private(set) var isLoading = false
     private(set) var hasReadError = false
     private(set) var routingStrategy: String?
@@ -25,6 +27,7 @@ final class CPARoutingViewModel {
     @ObservationIgnored private var didLoadSnapshot = false
     @ObservationIgnored private var lastSuccessfulEventIDs = Set<String>()
     @ObservationIgnored private var lastSuccessfulStart: Date?
+    @ObservationIgnored private var statisticsResetRevision = 0
 
     var displayedEvents: [CPAUsageEvent] { snapshot.events }
 
@@ -39,7 +42,35 @@ final class CPARoutingViewModel {
         return preferred + snapshot.events.filter { !preferredIDs.contains($0.id) }
     }
 
-    func reload(now: Date = .now, activityClock: @MainActor () -> Date = { .now },
+    /// 清除会同时撤下执行列表、最近记录和拓扑活动。保留独立读取的实时路由配置。
+    func invalidateAfterStatisticsClear(revision: Int, now: Date = .now,
+                                        calendar: Calendar = CPARoutingPresentation.localCalendar) {
+        guard statisticsResetRevision != revision else { return }
+        statisticsResetRevision = revision
+        generation &+= 1
+        snapshot = .empty(now: now, calendar: calendar)
+        timeZone = calendar.timeZone
+        latestActivityID = nil
+        activities = []
+        lastSuccessfulEventIDs.removeAll()
+        lastSuccessfulStart = snapshot.start
+        hasReadError = false
+        isLoading = false
+    }
+
+    func reload(store: UsageStatisticsStore, now: Date = .now,
+                calendar: Calendar = CPARoutingPresentation.localCalendar) async {
+        let revision = store.statisticsResetRevision
+        invalidateAfterStatisticsClear(revision: revision, now: now, calendar: calendar)
+        await reload(now: now, calendar: calendar) { now in
+            let next = try await store.queryRoutingSnapshot(now: now, calendar: calendar)
+            guard revision == store.statisticsResetRevision else { throw CancellationError() }
+            return next
+        }
+    }
+
+    func reload(now: Date = .now, calendar: Calendar = CPARoutingPresentation.localCalendar,
+                activityClock: @MainActor () -> Date = { .now },
                 load: @MainActor (Date) async throws -> CPARoutingSnapshot) async {
         generation &+= 1
         let requested = generation
@@ -70,14 +101,19 @@ final class CPARoutingViewModel {
                 activities = []
                 latestActivityID = nil
             }
+            // 在同一主线程提交新日期范围及显示时区；旧查询不得覆盖切换后的结果。
             snapshot = next
+            timeZone = calendar.timeZone
             lastSuccessfulEventIDs = Set(activityEvents.map(\.id))
             lastSuccessfulStart = next.start
             didLoadSnapshot = true
             hasReadError = false
+        } catch is CancellationError {
+            // 切页或被新清除代次替代时不提示读取失败。
         } catch {
             guard requested == generation, !Task.isCancelled else { return }
-            snapshot = .empty(now: now)
+            snapshot = .empty(now: now, calendar: calendar)
+            timeZone = calendar.timeZone
             latestActivityID = nil
             activities = []
             hasReadError = true

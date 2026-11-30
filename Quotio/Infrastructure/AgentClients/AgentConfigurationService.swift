@@ -75,6 +75,12 @@ actor AgentConfigurationService {
         var reasoningEffort: CodexReasoningEffort? = nil
         /// Claude 启动模型与三档别名映射分别回填，避免重新配置时强制切回 Opus。
         var defaultModel: String? = nil
+        /// 有效模型的旧读取接口保留；新表单独立显示可写的根值及更高优先级存在性。
+        var claudeStartupModel: String? = nil
+        var claudeHasForcedModel = false
+        var claudeGatewayAPIKey: String? = nil
+        var claudeHasExternalAuthentication = false
+        var claudeMenuBaseline: Data? = nil
         var claudeDefaultModel1M = false
         /// 仅保存自定义名称；旧自动 ID 名称归一为空，由表单和生成器统一回退到角色名。
         var modelDisplayNames: [ModelSlot: String] = [:]
@@ -91,6 +97,9 @@ actor AgentConfigurationService {
         var claudeSubagentModelForce: String? = nil
         /// 只读模型引用快照用于同一份兼容性预览；最终保存仍重新读取磁盘，不持有凭据副本。
         var claudeLegacyModelReferences = ClaudeLegacyModelReferences()
+        /// 新表单回显磁盘实值及已有投影归属；旧后台入口仍读取上面的兼容投影输入。
+        var claudeProjectedContexts: Set<String> = []
+        var claudeRawSubagentSelector: String? = nil
     }
     
     /// Represents a backup file that can be restored
@@ -306,6 +315,21 @@ actor AgentConfigurationService {
         }
         let platformHints = platformsByModel.compactMapValues { $0.count == 1 ? $0.first : nil }
 
+        let rawStartup = json["model"] as? String
+        let rawSubagent = env["CLAUDE_CODE_SUBAGENT_MODEL"]
+        var projectedContexts = Set<String>()
+        for slot in ModelSlot.allCases {
+            if let value = env["ANTHROPIC_DEFAULT_\(slot.envSuffix)_MODEL"],
+               projection?.isAutomaticContext(slot.rawValue, selector: value) == true {
+                projectedContexts.insert(slot.rawValue)
+            }
+        }
+        for (name, value) in [("default", rawStartup), ("subagent", rawSubagent)] {
+            if let value, projection?.isAutomaticContext(name, selector: value) == true {
+                projectedContexts.insert(name)
+            }
+        }
+
         return SavedAgentConfig(
             baseURL: baseURL,
             apiKey: apiKey,
@@ -313,6 +337,11 @@ actor AgentConfigurationService {
             isProxyConfigured: isProxy,
             backupFiles: listBackups(agent: .claudeCode),
             defaultModel: defaultModel,
+            claudeStartupModel: json["model"] as? String,
+            claudeHasForcedModel: !(env["ANTHROPIC_MODEL"]?.isEmpty ?? true),
+            claudeGatewayAPIKey: env["ANTHROPIC_API_KEY"],
+            claudeHasExternalAuthentication: json["apiKeyHelper"] != nil || env["ANTHROPIC_CUSTOM_HEADERS"] != nil,
+            claudeMenuBaseline: (try? AgentConfiguration.claudeMenuSnapshot(json["modelPicker"])) ?? nil,
             claudeDefaultModel1M: defaultModel1M,
             modelDisplayNames: displayNames,
             modelPlatformHints: platformHints,
@@ -330,7 +359,9 @@ actor AgentConfigurationService {
                     ? ClaudeModelReference(value).base : value
             },
             claudeSubagentModelForce: env["CLAUDE_CODE_SUBAGENT_MODEL_FORCE"],
-            claudeLegacyModelReferences: .read(json)
+            claudeLegacyModelReferences: .read(json),
+            claudeProjectedContexts: projectedContexts,
+            claudeRawSubagentSelector: rawSubagent
         )
     }
     
@@ -1345,8 +1376,16 @@ actor AgentConfigurationService {
                                          availableModels: [AvailableModel], shell: ShellType = .zsh) -> AgentConfigResult {
         let operation = ClaudeConfigurationOperation(mode: mode, storage: requestedStorage)
         let storageOption = operation.storage
-        // 自动保存与手动预览使用同一条校验；未填写的自定义值不能写成 0，也不能偷偷退回 200K。
-        if let tokens = requestedConfig.claudeMaxContextTokens, tokens <= 0 {
+        let writes = requestedConfig.claudeWrites
+        let usesLegacyMigration = writes == nil && requestedConfig.claudeCatalogManaged
+        let scopedEnvironmentKeys = writes.map { Set($0.flatMap(\.environmentKeys)) }
+        // 视图的选项限制不是事务授权；服务独立使用同一规则拒绝不安全的直调。
+        if let writes, let key = operation.scopedStorageErrorKey(for: writes) {
+            return .failure(error: key.localizedStatic())
+        }
+        // 未编辑的早期设置不归这次操作校验，也不能因刷新后目录解释不同而被重写。
+        if writes?.contains(.contextWindow) != false,
+           let tokens = requestedConfig.claudeMaxContextTokens, tokens <= 0 {
             return .failure(error: "agents.claude.advanced.context.validation".localizedStatic())
         }
         let configPath = claudeLocation.settings.path
@@ -1357,7 +1396,7 @@ actor AgentConfigurationService {
         var existingConfig: [String: Any]
         do { (originalData, existingConfig) = try readClaudeSettingsSnapshot() }
         catch { return .failure(error: "agents.claudeCompatibility.unreadable".localizedStatic()) }
-        if requestedConfig.claudeCatalogManaged {
+        if usesLegacyMigration {
             guard existingConfig["env"] == nil || existingConfig["env"] is [String: Any],
                   existingConfig["modelSettings"] == nil || existingConfig["modelSettings"] is [String: Any],
                   existingConfig["advisorModel"] == nil || existingConfig["advisorModel"] is String,
@@ -1365,7 +1404,7 @@ actor AgentConfigurationService {
                 return .failure(error: "agents.claudeCompatibility.unreadable".localizedStatic())
             }
         }
-        if requestedConfig.claudeCatalogManaged, let env = existingConfig["env"] as? [String: Any] {
+        if usesLegacyMigration, let env = existingConfig["env"] as? [String: Any] {
             let modelKeys = ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_MODEL", "ANTHROPIC_SMALL_FAST_MODEL",
                              "CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL_FORCE", "CLAUDE_CODE_MODEL_CAPABILITIES"]
                 + ModelSlot.allCases.map { "ANTHROPIC_DEFAULT_" + $0.envSuffix + "_MODEL" }
@@ -1373,8 +1412,29 @@ actor AgentConfigurationService {
                 return .failure(error: "agents.claudeCompatibility.unreadable".localizedStatic())
             }
         }
+        if let scopedEnvironmentKeys, !scopedEnvironmentKeys.isEmpty,
+           existingConfig["env"] != nil, !(existingConfig["env"] is [String: Any]) {
+            return .failure(error: "agents.claudeCompatibility.unreadable".localizedStatic())
+        }
+        if writes?.contains(.connection) == true {
+            let existingEnv = existingConfig["env"] as? [String: Any] ?? [:]
+            let oldSource = (existingEnv["ANTHROPIC_BASE_URL"] as? String).flatMap { ModelCatalogClient.claudeModelsURL(baseURL: $0) }
+            let desiredSource = ModelCatalogClient.claudeModelsURL(baseURL: requestedConfig.proxyURL)
+            guard desiredSource != nil, !requestedConfig.apiKey.isEmpty || !(requestedConfig.claudeGatewayAPIKey?.isEmpty ?? true) else {
+                return .failure(error: "agents.models.clientKeyRequired".localizedStatic())
+            }
+            if oldSource != desiredSource,
+               existingConfig["apiKeyHelper"] != nil || existingEnv["ANTHROPIC_CUSTOM_HEADERS"] != nil {
+                return .failure(error: "agents.claude.scoped.externalAuthentication".localizedStatic())
+            }
+        }
         var input = requestedConfig
-        if !input.claudeModelPicker.shouldWrite {
+        if let writes {
+            // 交互写入不重新认领目录，也不触发后台旧投影、角色迁移或自动重建菜单。
+            input.claudeCatalogManaged = false
+            input.claudeModelPicker.shouldWrite = writes.contains(.menu)
+        }
+        if writes == nil, !input.claudeModelPicker.shouldWrite {
             input.claudeModelPicker = .read(existingConfig["modelPicker"])
             // 未编辑菜单始终以最新磁盘为基线，仅撤销仍匹配来源记录的自动值，再由同一计划重新投影。
             if input.claudeCatalogManaged, let projection = ClaudeCatalogProjection.read(in: existingConfig) {
@@ -1385,7 +1445,7 @@ actor AgentConfigurationService {
         let plan = ClaudeConfigurationPlan(configuration: input, availableModels: availableModels,
                                            legacy: .read(existingConfig))
         let config = plan.configuration
-        if requestedConfig.claudeCatalogManaged {
+        if usesLegacyMigration {
             guard storageOption != .shellOnly else { return .failure(error: "agents.catalog.requiresJSON".localizedStatic()) }
             guard plan.catalogCount > 0 else { return .failure(error: "agents.models.empty".localizedStatic()) }
             guard plan.blockingReferences.isEmpty else {
@@ -1399,7 +1459,7 @@ actor AgentConfigurationService {
             guard let desired = config.claudeMaxContextTokens else { return true }
             return claudeContextTokens(from: old) != desired
         } ?? false
-        if storageOption == .shellOnly, contextNeedsJSON {
+        if storageOption == .shellOnly, writes?.contains(.contextWindow) != false, contextNeedsJSON {
             return .failure(error: "agents.claude.advanced.context.requiresJSON".localizedStatic())
         }
         let oldSubagent = ClaudeSubagentSettings(model: existingEnv["CLAUDE_CODE_SUBAGENT_MODEL"] as? String,
@@ -1414,10 +1474,10 @@ actor AgentConfigurationService {
             // 角色名未变也可能更换其目标；旧 JSON 中的角色映射同样会压过新的 Shell 映射。
             subagentNeedsJSON = true
         }
-        if storageOption == .shellOnly, subagentNeedsJSON {
+        if storageOption == .shellOnly, writes?.contains(.subagent) != false, subagentNeedsJSON {
             return .failure(error: "agents.claudeSubagent.requiresJSON".localizedStatic())
         }
-        if mode == .automatic, storageOption == .shellOnly, plan.requiresJSONUpdate {
+        if writes == nil, mode == .automatic, storageOption == .shellOnly, plan.requiresJSONUpdate {
             return .failure(error: "agents.claudeCompatibility.requiresJSON".localizedStatic())
         }
         let baseURL = clientServiceBaseURL(config.proxyURL)
@@ -1445,6 +1505,10 @@ actor AgentConfigurationService {
             "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": config.claudeGatewayModelDiscovery ? "1" : "0"
         ]
         // 仅明确的自定义值才覆盖客户端窗口。已有 200000 也是合法自定义值，不凭数值猜它是否来自旧版。
+        if writes?.contains(.connection) == true {
+            if config.apiKey.isEmpty { quotioEnvConfig.removeValue(forKey: "ANTHROPIC_AUTH_TOKEN") }
+            quotioEnvConfig["ANTHROPIC_API_KEY"] = config.claudeGatewayAPIKey
+        }
         if let tokens = config.effectiveClaudeMaxContextTokens {
             quotioEnvConfig["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = String(tokens)
         }
@@ -1480,59 +1544,93 @@ actor AgentConfigurationService {
         var shellEnvConfig = quotioEnvConfig
         // 手动配置中的 Shell 是可单独复制的备选方案，即使传入 both 也不能依赖 JSON 已应用。
         let clearShellOverride = mode == .automatic && storageOption == .both
-        if !clearShellOverride {
+        if writes == nil, !clearShellOverride {
             shellEnvConfig["ANTHROPIC_MODEL"] = effectiveDefaultModel
         }
+        let shellKeys = scopedEnvironmentKeys ?? Set(ClaudeManagedEnvironment.keys)
+        let writesShell = operation.writesShell && !shellKeys.isEmpty
         // 撤销与赋值共用同一份管理键集合，避免清空 Fable、压缩或子代理后旧 Shell export 残留。
         // 不靠字符串替换把 POSIX 脚本转换成 fish；每条声明由目标 Shell 原生生成。
         let shellExports = "# CLIProxyAPI Configuration for Claude Code\n"
-            + Set(ClaudeManagedEnvironment.keys).sorted().map { key in
+            + shellKeys.sorted().map { key in
                 shell.environmentStatement(key: key, value: shellEnvConfig[key])
             }.joined(separator: "\n")
         // JSON env 对同名 Shell 值有优先级：所有受管值统一比较，不能只检查上下文和子代理。
         // 只检查已存在的 JSON 覆盖；JSON 没有的键仍可以由 Shell 正常提供。
-        let shellNeedsJSON = ClaudeManagedEnvironment.keys.contains { key in
+        let shellNeedsJSON = shellKeys.contains { key in
             guard let old = existingEnv[key] else { return false }
             // 上下文已有严格整数规则，等价的旧字符串／JSON 整数不能在这里再次被原字节比较否定。
             if key == "CLAUDE_CODE_MAX_CONTEXT_TOKENS" { return contextNeedsJSON }
             if ["CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL_FORCE"].contains(key) { return subagentNeedsJSON }
             return (old as? String) != shellEnvConfig[key]
-        } || ((existingConfig["model"] as? String).map { $0 != effectiveDefaultModel } ?? false)
+        } || (writes == nil && ((existingConfig["model"] as? String).map { $0 != effectiveDefaultModel } ?? false))
         if operation.writesShell, !operation.writesJSON, shellNeedsJSON {
             return .failure(error: "agents.claudeCompatibility.requiresJSON".localizedStatic())
         }
 
         do {
             // 计划合并只修改已确认的模型引用，不重建未知结构；权限、hooks 等继续沿用原磁盘对象。
-            existingConfig = try plan.mergingLegacyReferences(into: existingConfig)
+            if writes == nil { existingConfig = try plan.mergingLegacyReferences(into: existingConfig) }
 
-            // Merge env object: preserve user's existing env keys, update only Quotio-managed keys.
-            // `DISABLE_AUTO_COMPACT` has no false value: remove a stale Quotio entry
-            // before merging when the user re-enables automatic compaction.
-            var mergedEnv = existingConfig["env"] as? [String: Any] ?? [:]
-            // 目标快照一次性替换我们已知的环境键：缺失意味着明确撤销，而非保留旧覆盖。
-            // 只移除受管键，未来 env 成员（包括数值、对象）仍按原始 JSON 类型保留。
-            for key in ClaudeManagedEnvironment.keys { mergedEnv.removeValue(forKey: key) }
-            for (key, value) in quotioEnvConfig {
-                mergedEnv[key] = value
+            // 交互写入只修改意图允许的 env 键；特别是切换启动默认不撤下 ANTHROPIC_MODEL，
+            // 也不把读回的旧角色、高级设置或内部投影重新序列化到磁盘。
+            let jsonEnvironmentKeys = scopedEnvironmentKeys ?? Set(ClaudeManagedEnvironment.keys)
+            if !jsonEnvironmentKeys.isEmpty {
+                var mergedEnv = existingConfig["env"] as? [String: Any] ?? [:]
+                for key in jsonEnvironmentKeys {
+                    if writes != nil, key == "ANTHROPIC_BASE_URL", let oldURL = mergedEnv[key] as? String,
+                       ModelCatalogClient.claudeModelsURL(baseURL: oldURL) == ModelCatalogClient.claudeModelsURL(baseURL: config.proxyURL) {
+                        // 仅修改凭据时保留独立地址的原值（包括版本段／尾斜杠），不因移除输入框改写存储。
+                        continue
+                    }
+                    mergedEnv[key] = quotioEnvConfig[key]
+                }
+                existingConfig["env"] = mergedEnv
             }
-            existingConfig["env"] = mergedEnv
-
-            // Update model field (other top-level keys are automatically preserved)
-            existingConfig["model"] = effectiveDefaultModel
+            if writes?.contains(.startupDefault) != false {
+                existingConfig["model"] = effectiveDefaultModel
+            }
 
             // 精选列表只管理菜单显示，不写 availableModels 限制，也不改变实际角色映射。
             // 外部扩展字段由模型层保留；切回原生列表是用户明确选择，才撤下当前菜单。
-            if config.claudeModelPicker.shouldWrite {
+            var scopedMenuRows: [[String: Any]]?
+            if writes?.contains(.menu) == true {
+                guard try AgentConfiguration.claudeMenuSnapshot(existingConfig["modelPicker"]) == config.claudeMenuBaseline else {
+                    return .failure(error: "agents.catalog.fileChanged".localizedStatic())
+                }
+                if let menu = try config.scopedClaudeMenu(from: availableModels),
+                   let output = try JSONSerialization.jsonObject(with: menu) as? [String: Any],
+                   let rows = output["options"] as? [[String: Any]] {
+                    let oldOptions = (existingConfig["modelPicker"] as? [String: Any])?["options"] as? [[String: Any]]
+                    let preservedCount = config.claudeModelPicker.mode == .append ? oldOptions?.count ?? 0 : 0
+                    // 手动说明只复制新生成的行，不转录历史标签、说明或任意扩展字段。
+                    scopedMenuRows = Array(rows.dropFirst(preservedCount))
+                    existingConfig["modelPicker"] = output
+                }
+            } else if writes == nil, config.claudeModelPicker.shouldWrite {
                 if let picker = try config.claudePickerJSONObject() {
                     existingConfig["modelPicker"] = picker
                 } else if config.claudeModelPicker.mode == .native {
                     existingConfig.removeValue(forKey: "modelPicker")
                 }
             }
+            if config.claudePublishCPAMenu {
+                guard writes?.contains(.connection) == true, config.claudeModelPicker.mode == .append,
+                      let scopedMenuRows, !ClaudePublishedMenu.rows(from: availableModels).isEmpty,
+                      ClaudePublishedMenu.canPublish(in: existingConfig),
+                      let source = ClaudePublishedMenu.source(in: existingConfig) else {
+                    return .failure(error: "agents.claude.scoped.menuChanged".localizedStatic())
+                }
+                // 只登记本次新增的行。已存在的同 ID 行保持手工归属，即使其内容与生成值相同。
+                var owned: [String: String] = [:]
+                for row in scopedMenuRows {
+                    if let id = row["model"] as? String { owned[id] = try ClaudePublishedMenu.fingerprint(row) }
+                }
+                existingConfig = ClaudePublishedMenu.recording(in: existingConfig, source: source, rows: owned)
+            }
             // 原有 Magpie 菜单继续保留，只整理明确识别的显示元数据。
             // 这里处理实际磁盘对象，避免通过表单快照覆盖其他工具刚更新的账号或扩展字段。
-            if let picker = existingConfig["modelPicker"] {
+            if writes == nil, let picker = existingConfig["modelPicker"] {
                 existingConfig["modelPicker"] = ClaudeModelPresentation.formattedMagpieMenu(picker)
             }
 
@@ -1546,7 +1644,7 @@ actor AgentConfigurationService {
             let jsonString = String(data: jsonData, encoding: .utf8) ?? "{}"
             
             let shellProfilePath = shell.profilePath
-            let rawConfigs = [
+            var rawConfigs = [
                 RawConfigOutput(
                     format: .json,
                     content: jsonString,
@@ -1564,9 +1662,42 @@ actor AgentConfigurationService {
                 )
             ]
             
+            if let writes {
+                // 清单按路径分开赋值、删除、追加与手工输入凭据，不把遮罩值或 null 误当成目标配置。
+                // 剪贴板与显示使用同一清单；没有整个 env、旧菜单行或凭据内容。
+                var assignments: [String: Any] = [:]
+                var removals: [String] = []
+                var credentials: [String] = []
+                for key in (scopedEnvironmentKeys ?? []).sorted() {
+                    let path = "/env/" + key
+                    if let value = quotioEnvConfig[key] {
+                        if ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"].contains(key) { credentials.append(path) }
+                        else { assignments[path] = value }
+                    } else { removals.append(path) }
+                }
+                if writes.contains(.startupDefault) { assignments["/model"] = effectiveDefaultModel }
+                var review: [String: Any] = [:]
+                if let rows = scopedMenuRows {
+                    if config.claudeModelPicker.mode == .append {
+                        review["append"] = ["/modelPicker/options": rows]
+                    } else {
+                        assignments["/modelPicker/options"] = rows
+                        assignments["/modelPicker/replaceBuiltInOptions"] = true
+                    }
+                }
+                if !assignments.isEmpty { review["set"] = assignments }
+                if !removals.isEmpty { review["remove"] = removals }
+                if !credentials.isEmpty { review["enterCredentials"] = credentials }
+                let reviewData = try JSONSerialization.data(withJSONObject: review, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+                rawConfigs = [RawConfigOutput(format: .review, content: String(decoding: reviewData, as: UTF8.self),
+                    filename: "settings.json", targetPath: configPath,
+                    instructions: "agents.claude.scoped.redactedPreview".localizedStatic())]
+            }
+
             if mode == .automatic {
-                let shouldWriteJson = operation.writesJSON
-                let committed = shouldWriteJson ? try commitClaudeSettings(jsonData, expected: originalData, plan: plan) : nil
+                let shouldWriteJson = operation.writesJSON && writes?.isEmpty != true
+                let committed = shouldWriteJson
+                    ? try commitClaudeSettings(jsonData, expected: originalData, plan: writes == nil ? plan : nil) : nil
                 let backupPath = committed?.backupPath
 
                 let instructions: String
@@ -1576,14 +1707,14 @@ actor AgentConfigurationService {
                 case .shellOnly:
                     instructions = "Shell exports ready. Add to your shell profile to complete setup."
                 case .both:
-                    instructions = "Configuration saved to " + configPath + " and shell profile updated."
+                    instructions = "Configuration saved to " + configPath + (writesShell ? " and shell profile updated." : "")
                 }
-                
+
                 var result = AgentConfigResult.success(
                     type: .both,
                     mode: mode,
                     configPath: shouldWriteJson ? configPath : nil,
-                    shellConfig: (storageOption == .shellOnly || storageOption == .both) ? shellExports : nil,
+                    shellConfig: writesShell ? shellExports : nil,
                     rawConfigs: rawConfigs,
                     instructions: instructions,
                     modelsConfigured: config.claudeCatalogManaged ? config.configuredClaudeSlots.count : 3,
@@ -1591,17 +1722,19 @@ actor AgentConfigurationService {
                 )
                 // JSON 与 Shell 是同一用户操作的两个阶段，第二阶段失败必须能回滚所有 JSON 保存方式。
                 result.claudeRollback = committed?.receipt
-                result.claudeShellAction = operation.writesShell ? .replace(shellExports)
-                    : config.claudeCatalogManaged ? .remove : .preserve
+                result.claudeShellAction = writesShell ? .replace(shellExports)
+                    : usesLegacyMigration ? .remove : .preserve
                 return result
             } else {
                 return .success(
                     type: .both,
                     mode: mode,
                     configPath: configPath,
-                    shellConfig: shellExports,
+                    // 按字段的手动结果是脱敏审阅，不提供包含真实凭据的可执行脚本。
+                    shellConfig: writes == nil ? shellExports : nil,
                     rawConfigs: rawConfigs,
-                    instructions: contextNeedsJSON ? "agents.claude.advanced.context.requiresJSON".localizedStatic()
+                    instructions: writes != nil ? "agents.claude.scoped.redactedPreview".localizedStatic()
+                        : contextNeedsJSON ? "agents.claude.advanced.context.requiresJSON".localizedStatic()
                         : (shellNeedsJSON || subagentNeedsJSON || config.claudeCatalogManaged) ? "agents.claudeSubagent.shellNeedsJSON".localizedStatic()
                         : "Choose one option: save settings.json OR add shell exports to your profile:",
                     modelsConfigured: config.claudeCatalogManaged ? config.configuredClaudeSlots.count : 3
@@ -1990,6 +2123,76 @@ actor AgentConfigurationService {
         if let content = preview.rawConfigs.first(where: { $0.format == .json })?.content,
            (try? Data(contentsOf: path)) == Data(content.utf8) { return preview }
         return generateClaudeCodeConfig(config: config, mode: .automatic, storageOption: .jsonOnly, availableModels: models)
+    }
+
+    /// 只读账号联动源：同时验证磁盘连接、CPA 目录地址及细粒度凭证，旧菜单不会自动迁入。
+    func publishedClaudeMenuSource(serviceBaseURLs: [String]) -> AgentConfiguration? {
+        guard let settings = try? readClaudeSettingsSnapshot().object,
+              let source = ClaudePublishedMenu.source(in: settings),
+              ClaudePublishedMenu.records(in: settings, source: source) != nil,
+              let env = settings["env"] as? [String: Any], let url = env["ANTHROPIC_BASE_URL"] as? String,
+              let endpoint = ModelCatalogClient.claudeModelsURL(baseURL: url),
+              serviceBaseURLs.contains(where: { ModelCatalogClient.claudeModelsURL(baseURL: $0) == endpoint }) else { return nil }
+        var config = AgentConfiguration(agent: .claudeCode, proxyURL: url, apiKey: env["ANTHROPIC_AUTH_TOKEN"] as? String ?? "")
+        config.claudeGatewayAPIKey = env["ANTHROPIC_API_KEY"] as? String
+        return config
+    }
+
+    func synchronizePublishedClaudeMenu(source: String, models: [AvailableModel],
+                                        authorization: ClaudeCatalogCommitAuthorization) -> AgentConfigResult? {
+        authorization.withPermission {
+            do {
+                let snapshot = try readClaudeSettingsSnapshot()
+                var settings = snapshot.object
+                guard ClaudePublishedMenu.source(in: settings) == source,
+                      let prior = ClaudePublishedMenu.records(in: settings, source: source),
+                      var menu = settings["modelPicker"] as? [String: Any],
+                      let rows = menu["options"] as? [[String: Any]],
+                      rows.allSatisfy({ $0["model"] is String }) else { return nil }
+                let incoming = ClaudePublishedMenu.rows(from: models)
+                let live = Set(incoming.compactMap { $0["model"] })
+                // 目录没有可发布条目时不作破坏性推断；不把空、晚到或不完整的证据作为清空菜单许可。
+                guard !live.isEmpty else { return nil }
+                let counts = Dictionary(grouping: rows.compactMap { $0["model"] as? String }, by: { $0 }).mapValues(\.count)
+                var next: [[String: Any]] = []
+                // 文件中的人工删除／编辑也属于用户意图；保留放弃归属标记，避免后续目录把行复原。
+                let manual = "manual"
+                var owned = prior.filter { $0.value == manual || counts[$0.key] == nil }.mapValues { _ in manual }
+                var menuChanged = false
+                for row in rows {
+                    guard let id = row["model"] as? String, let fingerprint = prior[id] else {
+                        next.append(row)
+                        continue
+                    }
+                    guard counts[id] == 1, try ClaudePublishedMenu.fingerprint(row) == fingerprint else {
+                        owned[id] = manual
+                        next.append(row)
+                        continue
+                    }
+                    if live.contains(id) {
+                        owned[id] = fingerprint
+                        next.append(row)
+                    } else { menuChanged = true }
+                }
+                var seen = Set(next.compactMap { $0["model"] as? String })
+                for row in incoming {
+                    guard let id = row["model"], owned[id] != manual, seen.insert(id).inserted else { continue }
+                    next.append(row)
+                    owned[id] = try ClaudePublishedMenu.fingerprint(row)
+                    menuChanged = true
+                }
+                guard owned != prior || menuChanged else { return nil }
+                menu["options"] = next
+                settings["modelPicker"] = menu
+                settings = ClaudePublishedMenu.recording(in: settings, source: source, rows: owned)
+                let data = try JSONSerialization.data(withJSONObject: settings, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+                let committed = try commitClaudeSettings(data, expected: snapshot.data)
+                return .success(type: .file, mode: .automatic, configPath: claudeLocation.settings.path,
+                                instructions: "", backupPath: committed.backupPath)
+            } catch {
+                return .failure(error: "agents.catalog.fileChanged".localizedStatic())
+            }
+        } ?? nil
     }
 
     private func backupIfPresent(_ path: String) throws -> String? {

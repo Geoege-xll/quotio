@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// 设置专用的原生别名页面。复用现有 CPA ViewModel 与服务，保持创建、删除、
-/// 配置版本检查和部分保存失败提示；代理配置弹窗继续使用原有 sheet，不受此导航改动影响。
+/// 配置版本检查以及接受与目录观察的独立反馈，保留原生导航。
 struct SettingsModelAliasesScreen: View {
     @Environment(QuotaViewModel.self) private var viewModel
     @State private var store = CPAModelAliasesViewModel()
@@ -26,11 +26,11 @@ struct SettingsModelAliasesScreen: View {
             } else {
                 Section {
                     NavigationLink {
-                        SettingsModelAliasEditor(store: store, client: viewModel.apiClient)
+                        SettingsModelAliasEditor(store: store, host: viewModel)
                     } label: {
                         Label("cpaAliases.create".localized(), systemImage: "plus")
                     }
-                    .disabled(busy)
+                    .disabled(!store.canWrite || store.sources.isEmpty)
                 } footer: { Text("cpaAliases.sharedWarning".localized()) }
                 statusSections
                 Section {
@@ -51,15 +51,15 @@ struct SettingsModelAliasesScreen: View {
         .searchable(text: $search, prompt: Text("cpaAliases.search".localized()))
         .toolbar {
             ToolbarItem {
-                Button { Task { await store.load(client: viewModel.apiClient) } } label: {
+                Button { Task { await store.load(host: viewModel) } } label: {
                     Label("action.refresh".localized(), systemImage: "arrow.clockwise")
                 }
                 .disabled(busy || !available)
             }
         }
         // 不可用时不发起管理请求；返回列表时重新读取，避免使用其他客户端修改前的快照。
-        .task(id: available) {
-            if available && !store.isSaving { await store.load(client: viewModel.apiClient) }
+        .task(id: viewModel.apiClient.map(ObjectIdentifier.init)) {
+            await store.load(host: available ? viewModel : nil)
         }
         .navigationBarBackButtonHidden(store.isSaving)
         .confirmationDialog("cpaAliases.deleteTitle".localized(), isPresented: Binding(
@@ -79,6 +79,12 @@ struct SettingsModelAliasesScreen: View {
     @ViewBuilder private var statusSections: some View {
         if store.isLoading || store.isSaving {
             Section { ProgressView().controlSize(.small) }
+        }
+        if let status = store.status {
+            Section {
+                Label(status.message, systemImage: status == .observed ? "checkmark.circle" : "clock")
+                    .foregroundStyle(.secondary)
+            }
         }
         if let error = store.errorMessage {
             Section {
@@ -106,7 +112,7 @@ struct SettingsModelAliasesScreen: View {
             Text(verbatim: entry.effort ?? "cpaAliases.unspecified".localized())
                 .font(.caption).foregroundStyle(.secondary)
             Button { pendingDelete = entry } label: { Image(systemName: "trash") }
-                .buttonStyle(.borderless).disabled(busy)
+                .buttonStyle(.borderless).disabled(!store.canWrite)
                 .accessibilityLabel("action.delete".localized() + " " + entry.alias)
         }
     }
@@ -117,7 +123,7 @@ struct SettingsModelAliasesScreen: View {
 private struct SettingsModelAliasEditor: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable var store: CPAModelAliasesViewModel
-    let client: ManagementAPIClient?
+    let host: QuotaViewModel
     @State private var sourceID = ""
     @State private var alias = ""
     @State private var effort = ""
@@ -157,7 +163,7 @@ private struct SettingsModelAliasEditor: View {
                 Section {
                     Label(error, systemImage: "exclamationmark.triangle").textSelection(.enabled)
                     Button("settings.navigation.reload".localized()) {
-                        Task { await store.load(client: client) }
+                        Task { await store.load(host: host) }
                     }
                     .disabled(busy)
                 }
@@ -172,7 +178,7 @@ private struct SettingsModelAliasEditor: View {
                         }
                     }
                     .buttonStyle(.quotioPrimaryMicroCapsule(height: 26))
-                    .disabled(busy || source == nil || alias.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(!store.canWrite || source == nil || alias.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             } footer: { Text("cpaAliases.sharedWarning".localized()) }
         }

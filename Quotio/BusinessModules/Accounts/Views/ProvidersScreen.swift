@@ -35,6 +35,8 @@ struct ProvidersScreen: View {
     @State private var pendingOfficialOpenAIAddition = false
     @State private var switchingAccount: AccountRowData?
     @State private var isResettingAllCooldowns = false
+    @State private var providerSyncRevision = UUID()
+    @State private var providerSyncStatus: String?
     // nil 表示“全部服务商”，此筛选状态与 OAuth 弹窗的 selectedProvider 完全独立。
     @State private var selectedAccountProvider: AIProvider?
     @State private var isDropTargeted = false
@@ -116,6 +118,17 @@ struct ProvidersScreen: View {
 
                 // 一个账号同时呈现连接操作与完整额度，不再嵌套第二个额度页面或 Tab。
                 providerFilter
+                if viewModel.proxyManager.proxyStatus.running {
+                    Text("accounts.providerSync.catalogScope".localized())
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let providerSyncStatus {
+                    Label(providerSyncStatus.localized(), systemImage: "info.circle")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("accounts.providerSyncStatus")
+                }
                 accountsSection
 
                 customProvidersSection
@@ -191,17 +204,7 @@ struct ProvidersScreen: View {
                 initialProviderType: mode.initialProviderType,
                 isAddingOfficialOpenAI: mode.isAddingOfficialOpenAI
             ) { provider in
-                // Check if provider already exists by ID to determine if we're updating or adding
-                let previous = customProviderService.providers.first { $0.id == provider.id }
-                viewModel.prepareCustomProviderQuotaMutation(previous: previous, replacement: provider,
-                    legacyNameIsUnique: previous.map { old in
-                        customProviderService.providers.filter { $0.type == old.type && $0.name == old.name }.count == 1
-                    } ?? false)
-                if previous != nil {
-                    customProviderService.updateProvider(provider)
-                } else {
-                    customProviderService.addProvider(provider)
-                }
+                guard saveCustomProvider(provider) else { return }
                 syncCustomProvidersToConfig()
                 if provider.type == .clinePass {
                     Task { await viewModel.refreshQuota(for: .clinePass, waitForAvailability: true) }
@@ -226,16 +229,7 @@ struct ProvidersScreen: View {
         }
         .sheet(isPresented: $showGLMConnectionSheet) {
             GLMAPIKeySheet(provider: editingGLMProvider) { provider in
-                let previous = customProviderService.providers.first { $0.id == provider.id }
-                viewModel.prepareCustomProviderQuotaMutation(previous: previous, replacement: provider,
-                    legacyNameIsUnique: previous.map { old in
-                        customProviderService.providers.filter { $0.type == old.type && $0.name == old.name }.count == 1
-                    } ?? false)
-                if previous != nil {
-                    customProviderService.updateProvider(provider)
-                } else {
-                    customProviderService.addProvider(provider)
-                }
+                guard saveCustomProvider(provider) else { return }
                 editingGLMProvider = nil
                 syncCustomProvidersToConfig()
                 Task { await viewModel.refreshQuota(for: .glm, waitForAvailability: true) }
@@ -247,16 +241,7 @@ struct ProvidersScreen: View {
                 targetProvider: mainstreamTargetProvider,
                 provider: editingMainstreamProvider
             ) { provider in
-                let previous = customProviderService.providers.first { $0.id == provider.id }
-                viewModel.prepareCustomProviderQuotaMutation(previous: previous, replacement: provider,
-                    legacyNameIsUnique: previous.map { old in
-                        customProviderService.providers.filter { $0.type == old.type && $0.name == old.name }.count == 1
-                    } ?? false)
-                if previous != nil {
-                    customProviderService.updateProvider(provider)
-                } else {
-                    customProviderService.addProvider(provider)
-                }
+                guard saveCustomProvider(provider) else { return }
                 editingMainstreamProvider = nil
                 syncCustomProvidersToConfig()
                 let target = mainstreamTargetProvider
@@ -559,11 +544,12 @@ struct ProvidersScreen: View {
                                 customProviderSheetMode = .edit(provider)
                             },
                             onDelete: {
-                                customProviderService.deleteProvider(id: provider.id)
-                                syncCustomProvidersToConfig()
+                                if removeCustomProvider(provider) { syncCustomProvidersToConfig(removingProviderID: provider.id) }
                             },
                             onToggle: {
-                                customProviderService.toggleProvider(id: provider.id)
+                                guard customProviderService.toggleProvider(id: provider.id) else {
+                                    reportLocalProviderFailure(); return
+                                }
                                 syncCustomProvidersToConfig()
                             }
                         )
@@ -643,26 +629,16 @@ struct ProvidersScreen: View {
             // GLM accounts are stored as custom providers
             // Find the GLM provider by ID and delete it
             if let glmProvider = customProviderService.providers.first(where: { $0.id.uuidString == account.id }) {
-                viewModel.prepareCustomProviderQuotaMutation(previous: glmProvider, replacement: nil,
-                    legacyNameIsUnique: customProviderService.providers.filter {
-                        $0.type == glmProvider.type && $0.name == glmProvider.name
-                    }.count == 1)
-                customProviderService.deleteProvider(id: glmProvider.id)
-                viewModel.syncMenuBarSelection()
-                syncCustomProvidersToConfig()
+                guard removeCustomProvider(glmProvider) else { return }
+                syncCustomProvidersToConfig(removingProviderID: glmProvider.id)
             }
             return
         }
 
         if account.provider == .clinePass {
             if let provider = customProviderService.providers.first(where: { $0.id.uuidString == account.id }) {
-                viewModel.prepareCustomProviderQuotaMutation(previous: provider, replacement: nil,
-                    legacyNameIsUnique: customProviderService.providers.filter {
-                        $0.type == provider.type && $0.name == provider.name
-                    }.count == 1)
-                customProviderService.deleteProvider(id: provider.id)
-                viewModel.syncMenuBarSelection()
-                syncCustomProvidersToConfig()
+                guard removeCustomProvider(provider) else { return }
+                syncCustomProvidersToConfig(removingProviderID: provider.id)
                 await viewModel.refreshQuota(for: .clinePass, waitForAvailability: true)
             }
             return
@@ -670,13 +646,8 @@ struct ProvidersScreen: View {
 
         if account.provider == .deepseek || account.provider == .moonshot || account.provider == .minimax {
             if let target = customProviderService.providers.first(where: { $0.id.uuidString == account.id }) {
-                viewModel.prepareCustomProviderQuotaMutation(previous: target, replacement: nil,
-                    legacyNameIsUnique: customProviderService.providers.filter {
-                        $0.type == target.type && $0.name == target.name
-                    }.count == 1)
-                customProviderService.deleteProvider(id: target.id)
-                viewModel.syncMenuBarSelection()
-                syncCustomProvidersToConfig()
+                guard removeCustomProvider(target) else { return }
+                syncCustomProvidersToConfig(removingProviderID: target.id)
             }
             return
         }
@@ -836,22 +807,74 @@ struct ProvidersScreen: View {
         }
     }
 
-    private func syncCustomProvidersToConfig() {
-        // 显式配置变更就是菜单目录变化，不能等离线额度刷新成功后才发布。
+    private func saveCustomProvider(_ provider: CustomProvider) -> Bool {
+        let previous = customProviderService.providers.first { $0.id == provider.id }
+        let unique = previous.map { old in
+            customProviderService.providers.filter { $0.type == old.type && $0.name == old.name }.count == 1
+        } ?? false
+        let saved = previous == nil ? customProviderService.addProvider(provider) : customProviderService.updateProvider(provider)
+        guard saved else { reportLocalProviderFailure(); return false }
+        // 本地记录成功后才撤销旧额度并启动同步；保存失败时保留当前列表与已确认目录。
+        viewModel.prepareCustomProviderQuotaMutation(previous: previous, replacement: provider, legacyNameIsUnique: unique)
+        return true
+    }
+
+    private func removeCustomProvider(_ provider: CustomProvider) -> Bool {
+        let unique = customProviderService.providers.filter { $0.type == provider.type && $0.name == provider.name }.count == 1
+        guard customProviderService.deleteProvider(id: provider.id) else { reportLocalProviderFailure(); return false }
+        viewModel.prepareCustomProviderQuotaMutation(previous: provider, replacement: nil, legacyNameIsUnique: unique)
+        return true
+    }
+
+    private func reportLocalProviderFailure() {
+        providerSyncRevision = UUID()
+        providerSyncStatus = "accounts.providerSync.localFailed"
+    }
+
+    private func syncCustomProvidersToConfig(removingProviderID: UUID? = nil) {
         viewModel.syncMenuBarSelection()
-        // 服务运行时使用 CPA 8 的局部配置接口；停止时由下一次启动统一同步。
+        let revision = UUID()
+        providerSyncRevision = revision
+        providerSyncStatus = "accounts.providerSync.localSaved"
+        let source = viewModel.refreshContext(), sourceClient = viewModel.apiClient, clientKeys = viewModel.apiKeys
         Task { @MainActor in
-            let source = viewModel.refreshContext()
+            var refresh: QuotaViewModel.AccountModelCatalogRefresh?
             do {
-                try await viewModel.proxyManager.syncCustomProvidersToConfig()
-                guard viewModel.proxyManager.proxyStatus.running else { return }
-                // API Key 连接的启停／编辑也会改变 CPA 暴露的模型；必须等 v8 同步成功后再读目录。
-                // 复用本任务及两个目录原宿主，旧代理／模式响应不能废弃新目录；停止时不额外请求。
-                let refresh = viewModel.invalidateModelsAfterCPAAccountChange(source: source)
+                let result = try await viewModel.proxyManager.syncCustomProvidersToConfig(
+                    catalogKey: clientKeys.first, removingProviderID: removingProviderID
+                ) {
+                    // 接受后立即失效旧目录；旧客户端的回执不得触发另一来源的刷新。
+                    if viewModel.apiClient === sourceClient, viewModel.apiKeys == clientKeys {
+                        refresh = viewModel.invalidateModelsAfterCPAAccountChange(source: source)
+                    }
+                    if providerSyncRevision == revision {
+                        providerSyncStatus = "accounts.providerSync.observing"
+                    }
+                }
+                // 目录返回时再核对发起操作的客户端与凭据；变化后不能将旧观察呈现为同步完成。
+                let observationIsCurrent = refresh != nil && viewModel.canUseRefreshSource(source)
+                    && viewModel.apiClient === sourceClient && viewModel.apiKeys == clientKeys
+                if providerSyncRevision == revision {
+                    switch result {
+                    case .stopped: providerSyncStatus = "accounts.providerSync.stopped"
+                    case .noChange: providerSyncStatus = "accounts.providerSync.noChange"
+                    case .catalogObserved where observationIsCurrent:
+                        providerSyncStatus = "accounts.providerSync.observed"
+                    case .catalogObserved, .insufficientEvidence: providerSyncStatus = "accounts.providerSync.insufficient"
+                    }
+                }
                 await viewModel.refreshModelsAfterCPAAccountChange(refresh)
+            } catch is CancellationError {
+                if providerSyncRevision == revision {
+                    providerSyncStatus = refresh == nil ? "accounts.providerSync.unconfirmed" : "accounts.providerSync.insufficient"
+                }
+            } catch ManagementAPIClient.ProviderConfigError.conflict {
+                if providerSyncRevision == revision { providerSyncStatus = "accounts.providerSync.conflict" }
+            } catch ManagementAPIClient.ProviderConfigError.rejected {
+                if providerSyncRevision == revision { providerSyncStatus = "accounts.providerSync.rejected" }
             } catch {
-                guard viewModel.canUseRefreshSource(source) else { return }
-                viewModel.errorMessage = error.localizedDescription
+                // 不回显服务器错误正文；其中可能含有上游凭据。
+                if providerSyncRevision == revision { providerSyncStatus = "accounts.providerSync.unconfirmed" }
             }
         }
     }

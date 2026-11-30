@@ -17,10 +17,14 @@ final class ClaudeLoopbackGateway: @unchecked Sendable {
     private let subagentType: String?
     var requests: [Request] { lock.withLock { records } }
     var url: String { "http://127.0.0.1:\(listener.port!.rawValue)" }
+    private let pickerOnly: Bool
+    private var deniedPickerRequests = 0
+    var pickerRequestsDenied: Int { lock.withLock { deniedPickerRequests } }
 
-    init(subagentType: String? = nil, acceptedModels: Set<String>? = nil) throws {
+    init(subagentType: String? = nil, acceptedModels: Set<String>? = nil, pickerOnly: Bool = false) throws {
         self.subagentType = subagentType
         self.acceptedModels = acceptedModels
+        self.pickerOnly = pickerOnly
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
         listener = try NWListener(using: parameters)
@@ -54,6 +58,14 @@ final class ClaudeLoopbackGateway: @unchecked Sendable {
             if let boundary = bytes.range(of: Data("\r\n\r\n".utf8)) {
                 let header = String(decoding: bytes[..<boundary.lowerBound], as: UTF8.self)
                 let lines = header.components(separatedBy: "\r\n")
+                let requestLine = (lines.first ?? "").split(separator: " ")
+                if self.pickerOnly, !(requestLine.count == 3 && requestLine[0] == "GET"
+                    && requestLine[1].split(separator: "?", maxSplits: 1).first == "/v1/models") {
+                    // 只读夹具在解析请求体之前拒绝所有其它路由，不模拟 Messages 或探测的成功响应。
+                    self.lock.withLock { self.deniedPickerRequests += 1 }
+                    self.sendJSON(connection, status: "405 Method Not Allowed", object: ["error": "picker-only fixture"])
+                    return
+                }
                 let fields = lines.dropFirst().reduce(into: [String: String]()) { fields, line in
                     guard let colon = line.firstIndex(of: ":") else { return }
                     fields[line[..<colon].lowercased()] = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
@@ -145,6 +157,7 @@ final class ClaudeInteractiveWorkflowSession {
     private var transcript = Data()
     private let settings: URL
     private let workingRoot: URL
+    private let pickerOnly: Bool
     private var stopped = false
     private(set) var savedByInteractiveCommand = false
 
@@ -191,7 +204,7 @@ final class ClaudeInteractiveWorkflowSession {
             .write(to: directory.appendingPathComponent(".claude.json"), options: .atomic)
     }
 
-    init(root: URL, directory: URL, gatewayURL: String) throws {
+    init(root: URL, directory: URL, gatewayURL: String, pickerOnly: Bool = false) throws {
         let canonicalRoot = root.resolvingSymlinksInPath()
         let canonicalTemporary = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
         // 这个交互夹具只允许确认自己刚创建的临时工作区；拒绝任何用户项目或外部配置路径。
@@ -202,6 +215,7 @@ final class ClaudeInteractiveWorkflowSession {
                           userInfo: [NSLocalizedDescriptionKey: "交互式回归只允许使用自身创建的临时工作区"])
         }
         workingRoot = canonicalRoot
+        self.pickerOnly = pickerOnly
         settings = directory.appendingPathComponent("settings.json")
         try Self.prepareGlobalState(directory: directory, root: root)
         var master: Int32 = -1, slave: Int32 = -1
@@ -213,13 +227,31 @@ final class ClaudeInteractiveWorkflowSession {
         guard flags >= 0, fcntl(master, F_SETFL, flags | O_NONBLOCK) >= 0 else {
             try? childTerminal.close(); try? terminal.close(); throw Self.posixError()
         }
+        var profile = Self.sandboxProfile
+        var environment = Self.environment(root: root, directory: directory, gatewayURL: gatewayURL)
+        if pickerOnly {
+            guard let gateway = URLComponents(string: gatewayURL), gateway.scheme == "http",
+                  gateway.host == "127.0.0.1", let port = gateway.port, (1...65535).contains(port) else {
+                try? childTerminal.close(); try? terminal.close(); throw URLError(.badURL)
+            }
+            // 菜单回归仅允许自建监听端口；新 HOME 与显式读写拒绝同时隔离真实 CLI、应用文件及钥匙串。
+            func literal(_ path: String) -> String {
+                "\"" + path.replacingOccurrences(of: "\\", with: "\\\\")
+                    .replacingOccurrences(of: "\"", with: "\\\"") + "\""
+            }
+            let outsideHome = literal(FileManager.default.homeDirectoryForCurrentUser.path)
+            profile = profile.replacingOccurrences(of: "localhost:*", with: "localhost:\(port)")
+                + " (deny file-read* file-write* (subpath \(outsideHome)))"
+            environment["HOME"] = canonicalRoot.path
+            environment["XDG_CONFIG_HOME"] = canonicalRoot.appendingPathComponent(".config").path
+        }
         process.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
-        process.arguments = ["-p", Self.sandboxProfile, Self.executable, "--setting-sources", "user",
+        process.arguments = ["-p", profile, Self.executable, "--setting-sources", "user",
                              // 当前 CLI 的 MCP 配置要求显式 mcpServers 对象；空根对象会在启动阶段校验失败。
                              "--strict-mcp-config", "--mcp-config", "{\"mcpServers\":{}}", "--tools", "",
                              "--system-prompt", "Local fixture only."]
         process.currentDirectoryURL = root
-        process.environment = Self.environment(root: root, directory: directory, gatewayURL: gatewayURL)
+        process.environment = environment
         process.standardInput = childTerminal
         process.standardOutput = childTerminal
         process.standardError = childTerminal
@@ -246,6 +278,22 @@ final class ClaudeInteractiveWorkflowSession {
     private var hasNormalInputScreen: Bool {
         let output = compactText
         return output.contains("❯") && ["forshortcuts", "shift+tabtocycle", "foragents"].contains { output.contains($0) }
+    }
+
+    /// 正常输入页就绪后先取启动快照，再只输入无参数 /model；不选择条目，也不发送提示。
+    func openReadOnlyPicker(expecting labels: [String]) throws -> (text: String, settingsBeforeCommand: Data) {
+        guard pickerOnly else { throw URLError(.unsupportedURL) }
+        try prepareNormalInput()
+        let settingsBeforeCommand = try Data(contentsOf: settings)
+        transcript.removeAll(keepingCapacity: true)
+        try send("/model")
+        Thread.sleep(forTimeInterval: 0.1)
+        try send("\r")
+        try wait(timeout: 12, reason: "等待只读 /model 显示新增和手工条目") {
+            labels.allSatisfy { self.compactText.contains($0.replacingOccurrences(of: "\\s+", with: "", options: .regularExpression)) }
+        }
+        stop()
+        return (text, settingsBeforeCommand)
     }
 
     /// 通过普通 /model 命令走正常 userSettings 提交；没有 --model 标志，也不手工重写 settings.json。
