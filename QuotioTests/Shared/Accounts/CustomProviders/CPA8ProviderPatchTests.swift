@@ -38,7 +38,8 @@ final class CPA8ProviderPatchTests: XCTestCase {
         XCTAssertTrue(official.matches(["existing", "gpt-fixture"], beforeWrite: false))
     }
 
-    func testExplicitClaudeProviderRemovalUsesAcceptedOwnershipAndPreservesSharedRegistrations() throws {
+    // 让临时 MainActor 服务在 XCTest 的 Swift Task 内释放，规避较旧运行时的同步测试析构崩溃（swiftlang/swift#87316）。
+    func testExplicitClaudeProviderRemovalUsesAcceptedOwnershipAndPreservesSharedRegistrations() async throws {
         let domain = "CPA8ProviderPatchTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
         defer { defaults.removePersistentDomain(forName: domain) }
