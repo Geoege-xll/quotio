@@ -136,13 +136,6 @@ nonisolated enum AIProvider: String, CaseIterable, Codable, Identifiable, Sendab
         }
     }
     
-    var oauthEndpoint: String {
-        // v8 授权统一按 provider 查询；CLI 登录和浏览器会话类服务商继续使用各自现有流程。
-        // 已有属性保留，以免其他调用方依赖它，但不再暴露旧专用管理路径。
-        [.claude, .codex, .qwen, .iflow, .antigravity].contains(self)
-            ? "/oauth/auth-url?provider=" + rawValue : ""
-    }
-
     /// CPA 8 的内置 OAuth 列表不含 Qwen/iFlow；保留旧入口供已注册的 OAuth 插件使用。
     /// 这只是向用户说明必要条件，不猜测代理已安装插件，也不把现有账号从列表移除。
     var requiresCPA8OAuthPlugin: Bool { self == .qwen || self == .iflow }

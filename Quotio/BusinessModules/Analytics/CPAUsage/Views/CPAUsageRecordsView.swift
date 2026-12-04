@@ -68,8 +68,8 @@ struct CPAUsageRecordsView: View {
                 }
                 Text((selectedSection == .history ? "usage.records.historyNotice" : "usage.records.coverage").localized())
                     .font(.caption).foregroundStyle(.secondary)
-                if store.state == .legacy || store.state == .unsupported {
-                    Label("usage.records.legacy".localized(), systemImage: "info.circle")
+                if store.state == .unsupported {
+                    Label("usage.status.unsupported".localized(), systemImage: "info.circle")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 if let key = viewModel.errorKey {

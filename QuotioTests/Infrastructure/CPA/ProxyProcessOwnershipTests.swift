@@ -43,6 +43,31 @@ final class ProxyProcessOwnershipTests: XCTestCase {
     }
 
     #if DEBUG
+    func testStopKeepsOwnedProcessAliveUntilManagementCleanupFinishes() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let manager = CLIProxyManager(testingDirectory: directory)
+        let owned = try launchSleeper()
+        defer { if owned.isRunning { owned.terminate() } }
+        manager.setOwnedProcessForTesting(owned)
+        let beforeExit = expectation(description: "管理清理仍可访问本次持有的进程")
+        let (releases, release) = AsyncStream<Void>.makeStream()
+        defer { release.finish() }
+        let session = manager.runtimeSessionID
+
+        manager.stop {
+            XCTAssertTrue(owned.isRunning)
+            beforeExit.fulfill()
+            for await _ in releases { break }
+        }
+        await fulfillment(of: [beforeExit], timeout: 3)
+        XCTAssertNotEqual(manager.runtimeSessionID, session)
+        XCTAssertFalse(manager.proxyStatus.running)
+        XCTAssertTrue(owned.isRunning, "停止意图即时生效，但必须等待本机 v8 还原再结束进程")
+        release.yield(())
+        await manager.waitForStop()
+        XCTAssertFalse(owned.isRunning)
+    }
+
     func testShutdownWaitsForPreviouslyHandedOffAuthorizationProcess() async throws {
         let testingDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let manager = CLIProxyManager(testingDirectory: testingDirectory)

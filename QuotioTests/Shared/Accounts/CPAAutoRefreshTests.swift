@@ -45,7 +45,7 @@ final class CPAAutoRefreshTests: XCTestCase {
                 if let credentialGate, count == 1 { credentialStarted?.fulfill(); return .deferred(credentialGate) }
                 return .reply(directory)
             case "/v8/management/config/access/api-keys":
-                if request.httpMethod != "GET" { return .reply(#"{"status":"ok","config-version":8}"#) }
+                if request.httpMethod != "GET" { return .v8Config(#"{"status":"ok","config-version":8}"#) }
                 if let keyGate { keyStarted?.fulfill(); return .deferred(keyGate) }
                 return .replyStatus("[]", keyStatus)
             case "/v8/management/requests/api-call":
@@ -169,7 +169,7 @@ final class CPAAutoRefreshTests: XCTestCase {
         assertQuota(55, f)
         XCTAssertTrue(f.model.isMutatingAPIKeys)
         XCTAssertEqual(f.state.requests.filter { $0.url.path.hasSuffix("/api-keys") }.count, 1)
-        gate.release(.reply(#"["existing"]"#))
+        gate.release(.v8Config(#"["existing"]"#))
         let mutated = await mutation.value
         XCTAssertTrue(mutated)
         XCTAssertEqual(f.model.apiKeys, ["existing", "new"])

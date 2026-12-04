@@ -187,65 +187,38 @@ actor CPAModelAliasService {
         .init(key: "xai", protocolName: "codex")
     ]
     private let sections = [
-        ("codex-api-key", "Codex API", "codex-api", "codex"),
-        ("openai-compatibility", "OpenAI API", "openai-compatible", "openai"),
-        ("claude-api-key", "Claude API", "claude-api", "claude"),
-        ("gemini-api-key", "Gemini API", "gemini-api", "gemini")
+        ("api-keys.codex", "Codex API", "codex-api", "codex"),
+        ("api-keys.openai-compatibility", "OpenAI API", "openai-compatible", "openai"),
+        ("api-keys.claude", "Claude API", "claude-api", "claude"),
+        ("api-keys.gemini", "Gemini API", "gemini-api", "gemini")
     ]
 
-    private func usesV8(_ root: [String: Any]) -> Bool {
-        CPAConfigLayout.isMigratedV8(root)
-    }
-
-    /// v8 的 API 密钥分组位于 api-keys 下，旧字段只供尚未迁移的配置读取。
-    /// 来源 ID 保留完整路径，创建和删除时不会把新别名写回失效的顶层旧字段。
-    private func sectionPath(_ legacy: String, in root: [String: Any]) -> String {
-        guard usesV8(root) else { return legacy }
-        let family: String
-        switch legacy {
-        case "codex-api-key": family = "codex"
-        case "claude-api-key": family = "claude"
-        case "gemini-api-key": family = "gemini"
-        default: family = legacy
-        }
-        return "api-keys.\(family)"
-    }
-
+    // 管理 API 返回已投影的 v8 配置。旧磁盘字段只在启动迁移处理，别名服务始终读写正式路径。
     private func providers(_ section: String, in root: [String: Any]) -> [[String: Any]] {
-        guard section.hasPrefix("api-keys.") else { return root[section] as? [[String: Any]] ?? [] }
         let families = root["api-keys"] as? [String: Any] ?? [:]
         return families[String(section.dropFirst("api-keys.".count))] as? [[String: Any]] ?? []
     }
 
     private func setProviders(_ groups: [[String: Any]], section: String, in root: inout [String: Any]) {
-        guard section.hasPrefix("api-keys.") else { root[section] = groups; return }
         var families = root["api-keys"] as? [String: Any] ?? [:]
         families[String(section.dropFirst("api-keys.".count))] = groups
         root["api-keys"] = families
     }
 
     private func oauthAliases(in root: [String: Any]) -> [String: Any] {
-        if usesV8(root) {
-            let oauth = root["oauth"] as? [String: Any] ?? [:]
-            return oauth["model-alias"] as? [String: Any] ?? [:]
-        }
-        return root["oauth-model-alias"] as? [String: Any] ?? [:]
+        let oauth = root["oauth"] as? [String: Any] ?? [:]
+        return oauth["model-alias"] as? [String: Any] ?? [:]
     }
 
     private func setOAuthAliases(_ aliases: [String: Any], in root: inout [String: Any]) {
-        if usesV8(root) {
-            var oauth = root["oauth"] as? [String: Any] ?? [:]
-            oauth["model-alias"] = aliases
-            root["oauth"] = oauth
-        } else { root["oauth-model-alias"] = aliases }
+        var oauth = root["oauth"] as? [String: Any] ?? [:]
+        oauth["model-alias"] = aliases
+        root["oauth"] = oauth
     }
 
     private func payload(in root: [String: Any]) -> [String: Any] {
-        if usesV8(root) {
-            let requests = root["requests"] as? [String: Any] ?? [:]
-            return requests["payload"] as? [String: Any] ?? [:]
-        }
-        return root["payload"] as? [String: Any] ?? [:]
+        let requests = root["requests"] as? [String: Any] ?? [:]
+        return requests["payload"] as? [String: Any] ?? [:]
     }
 
     nonisolated struct ValidationError: LocalizedError {
@@ -301,8 +274,7 @@ actor CPAModelAliasService {
         }
         let catalog = Set(ids.map { $0.lowercased() })
         var sources: [CPAModelAliasSource] = []
-        for (legacySection, fallback, kind, protocolName) in sections {
-            let section = sectionPath(legacySection, in: root)
+        for (section, fallback, kind, protocolName) in sections {
             for (providerIndex, rawProvider) in providers(section, in: root).enumerated() {
                 guard rawProvider["disabled"] as? Bool != true else { continue }
                 let provider = text(rawProvider["name"]) ?? "\(fallback) \(providerIndex + 1)"
@@ -318,30 +290,49 @@ actor CPAModelAliasService {
                 }
             }
         }
-        let configuredCodex = Set(sources.filter { $0.kind == "codex-api" }.map { $0.model.lowercased() })
-        let authFiles = try? await client.fetchAuthFiles()
-        let active = authFiles.map { files in Set(files.filter { !$0.disabled }.map { normalizedChannel($0.provider) }) }
+        let credentialSources: (registrations: [AgentModelSourceCatalog.Registration], complete: Bool)
+        do {
+            credentialSources = try await AgentModelSourceCatalog.runtimeRegistrations(client: client)
+        } catch is CancellationError { throw CancellationError() }
+        catch { credentialSources = ([], false) }
+        var registeredModels: [String: Set<String>] = [:]
+        for registration in credentialSources.registrations {
+            guard let channel = registration.oauthChannel else { continue }
+            for model in registration.models where ids.contains(model.id) {
+                registeredModels[normalizedChannel(channel), default: []].insert(model.id)
+            }
+        }
         var unavailable: [String] = []
-        for channel in channels where active == nil || active!.contains(channel.key) {
+        for channel in channels {
+            let models = registeredModels[channel.key, default: []]
+            if !credentialSources.complete { unavailable.append(channel.key) }
+            guard !models.isEmpty else { continue }
+            var levelsByModel: [String: [String]] = [:]
             do {
                 let data = try await client.fetchModelAliasDefinitions(channel: channel.key)
-                let object = try JSONSerialization.jsonObject(with: data)
-                let wrapper = object as? [String: Any]
-                guard let definitions = object as? [[String: Any]] ?? wrapper?["models"] as? [[String: Any]] ?? wrapper?["data"] as? [[String: Any]] else {
+                guard let wrapper = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      wrapper["channel"] as? String == channel.key,
+                      let definitions = wrapper["models"] as? [[String: Any]] else {
                     throw failure("cpaAliases.invalidConfig")
                 }
                 for definition in definitions {
-                    guard let name = text(definition["id"]), catalog.contains(name.lowercased()),
-                          channel.key != "codex" || !configuredCodex.contains(name.lowercased()) else { continue }
-                    sources.append(.init(
-                        id: "\(channel.key)-oauth:\(name)", model: name, provider: "\(channel.key) OAuth",
-                        kind: "\(channel.key)-oauth", protocolName: channel.protocolName,
-                        levels: levels(definition, protocolName: channel.protocolName, apiFallback: false),
-                        channel: channel.key, section: nil, providerIndex: nil, modelIndex: nil
-                    ))
+                    guard let name = text(definition["id"]), models.contains(name) else { continue }
+                    levelsByModel[name] = levels(definition, protocolName: channel.protocolName, apiFallback: false)
                 }
             } catch is CancellationError { throw CancellationError() }
-            catch { unavailable.append(channel.key) }
+            catch { if !unavailable.contains(channel.key) { unavailable.append(channel.key) } }
+
+            // 已经发布的别名不是上游原始名称。渠道级别名使用原模型写入，不能叠加到现有别名上。
+            let publishedAliases = Set((oauthAliases(in: root)[channel.key] as? [[String: Any]] ?? [])
+                .compactMap { text($0["alias"]) })
+            for name in models.subtracting(publishedAliases) {
+                sources.append(.init(
+                    id: "\(channel.key)-oauth:\(name)", model: name, provider: "\(channel.key) OAuth",
+                    kind: "\(channel.key)-oauth", protocolName: channel.protocolName,
+                    levels: levelsByModel[name, default: []],
+                    channel: channel.key, section: nil, providerIndex: nil, modelIndex: nil
+                ))
+            }
         }
         try await checkSession()
         return .init(revision: version, sources: sources.sorted { $0.id < $1.id },
@@ -389,8 +380,7 @@ actor CPAModelAliasService {
                                     channel: channel, section: nil, providerIndex: nil, modelIndex: index))
             }
         }
-        for (legacySection, fallback, _, protocolName) in sections {
-            let section = sectionPath(legacySection, in: root)
+        for (section, fallback, _, protocolName) in sections {
             for (providerIndex, provider) in providers(section, in: root).enumerated() {
                 for (index, value) in (provider["models"] as? [Any] ?? []).enumerated() {
                     guard let model = identity(value), model.alias != model.name else { continue }
@@ -566,7 +556,7 @@ actor CPAModelAliasService {
 
     private func writableVersion(_ version: ManagementAPIClient.ConfigVersion?, expected: ManagementAPIClient.ConfigVersion,
                                  root: [String: Any]) throws -> ManagementAPIClient.ConfigVersion {
-        guard usesV8(root) else { throw failure("cpaAliases.invalidConfig") }
+        guard CPAConfigLayout.isMigratedV8(root) else { throw failure("cpaAliases.invalidConfig") }
         guard let version else { throw failure("cpaAliases.versionUnavailable") }
         guard version == expected else { throw ManagementAPIClient.ProviderConfigError.conflict }
         return version

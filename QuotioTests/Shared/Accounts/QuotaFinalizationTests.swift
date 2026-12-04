@@ -131,7 +131,7 @@ final class QuotaFinalizationTests: XCTestCase {
     func testAPIKeyWriteFailurePreservesConfirmedListAndDraftResult() async throws {
         let model = try fixture()
         let (client, state) = client { request, _ in
-            request.httpMethod == "GET" ? .reply(#"["existing"]"#) : .replyStatus("{}", 401)
+            request.httpMethod == "GET" ? .v8Config(#"["existing"]"#) : .replyStatus("{}", 401)
         }
         model.setAuthImportClientForTesting(client)
         model.apiKeys = ["existing"]
@@ -148,7 +148,7 @@ final class QuotaFinalizationTests: XCTestCase {
         let started = expectation(description: "首个修改已进入离线挂起请求")
         let (client, state) = client { request, count in
             if count == 1 { started.fulfill(); return .hold }
-            return request.httpMethod == "GET" ? .reply(#"["existing"]"#) : .reply(#"{"status":"ok","config-version":8}"#)
+            return request.httpMethod == "GET" ? .v8Config(#"["existing"]"#) : .v8Config(#"{"status":"ok","config-version":8}"#)
         }
         model.setAuthImportClientForTesting(client)
         model.apiKeys = ["existing"]

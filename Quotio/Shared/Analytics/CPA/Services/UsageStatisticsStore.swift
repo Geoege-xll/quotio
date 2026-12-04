@@ -12,7 +12,7 @@ nonisolated protocol UsageStatisticsClient: Sendable {
 extension ManagementAPIClient: UsageStatisticsClient {}
 
 nonisolated enum UsageCollectionState: Sendable {
-    case stopped, loading, live, disabled, unsupported, failed, storageError, legacy
+    case stopped, loading, live, disabled, unsupported, failed, storageError
 }
 
 /// 全应用唯一的用量队列消费者。视图只读快照；采集不依赖窗口 task 或配额刷新频率。
@@ -32,7 +32,6 @@ final class UsageStatisticsStore {
     private(set) var priceRevision = 0
     private(set) var state: UsageCollectionState = .stopped
     private(set) var isRefreshing = false
-    private(set) var legacyTotals: UsageTotals?
     private(set) var hasMalformedRecords = false
     @ObservationIgnored private let ledger: UsageLedger
     @ObservationIgnored private var client: (any UsageStatisticsClient)?
@@ -55,8 +54,8 @@ final class UsageStatisticsStore {
             legacyLedgerURL: root.appendingPathComponent("Quotio/UsageStatistics/ledger-v1.json"),
             legacyEventURL: root.appendingPathComponent("Quotio/UsageStatistics/usage-events.sqlite"))
     }
-    var hasData: Bool { snapshot.lastCollectedAt != nil || legacyTotals != nil }
-    var totals: UsageTotals { legacyTotals ?? snapshot.totals }
+    var hasData: Bool { snapshot.lastCollectedAt != nil }
+    var totals: UsageTotals { snapshot.totals }
     var statusKey: String {
         switch state {
         case .stopped: return "usage.status.stopped"
@@ -66,7 +65,6 @@ final class UsageStatisticsStore {
         case .unsupported: return "usage.status.unsupported"
         case .failed: return "usage.status.failed"
         case .storageError: return "usage.status.storageError"
-        case .legacy: return "usage.status.legacy"
         }
     }
 
@@ -98,7 +96,7 @@ final class UsageStatisticsStore {
         loop?.cancel()
         activeSession = sessionID
         self.client = client
-        queueUnsupported = false; legacyTotals = nil; state = .loading
+        queueUnsupported = false; state = .loading
         loop = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self, self.activeSession == sessionID else { return }
@@ -311,7 +309,6 @@ final class UsageStatisticsStore {
     func reloadAfterMaintenance() async throws {
         storageGeneration = UUID()
         statisticsResetRevision &+= 1
-        legacyTotals = nil
         hasMalformedRecords = false
         // 先失效界面；即使重读遇到磁盘故障，也不能让旧汇总继续作为删除后的有效统计。
         publish(UsageLedgerSnapshot())

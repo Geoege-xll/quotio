@@ -40,7 +40,7 @@
 | 二开状态 | 大量已修改文件和新增文件仍在工作区，尚未形成覆盖本轮成果的二开提交 |
 | AIUsage 参考提交 | `bdb83bbe077879855c03e656cbc2fe5890bd27e9` |
 | cc-switch 参考提交 | `db41d701879592b8eca938cbe5c5ac28dd732b9f` |
-| CPA 兼容基线 | 最低 8.0.0；当前支持经验证的 8.x 管理契约，真实隔离核验版本为 8.0.28 |
+| CPA 兼容基线 | 8.0.31 起的 8.x 版本；启动探测同时校验 v8 配置结构及强 ETag |
 
 这里的 Quotio HEAD 是**本地当前已提交基线**，不是“刚刚拉取并确认的最新上游”。本次文档编写没有执行 `git fetch`，也没有创建基线标签。当前 `HEAD` 上没有指向它的本地标签，不能只凭提交说明就假定本地存在 `v0.31.0` 标签。
 
@@ -287,7 +287,7 @@ cc-switch 从 `db41d701879592b8eca938cbe5c5ac28dd732b9f` 对比新提交，优�
 
 当前 Quotio 通过 `CLIProxyManager` 从 `router-for-me/CLIProxyAPI` 发布页获取二进制，不在应用工程中编译 CPA 源码。更新时记录实际 CPA 版本，并验证：
 
-2026-09-28 起，QuotioPlus 仅安装、激活和运行 CPA 8.x。官方仍同时发布 7.x，因此 Atom 发布源和版本列表必须先过滤主版本，再选择“最新”版本。既有 7.x 格式的 `config.yaml` 只作为迁移输入：先备份，使用 CPA 的 `/v8/management/config` 空 PATCH 完成官方迁移，验证 v8 配置和管理接口后保留首次迁移备份；失败时恢复原文件。新配置应直接使用 `server`、`management`、`access.api-keys`、`api-keys.<provider>`、`oauth`、`requests` 与 `observability` 结构。2026-10-14 起，全部现有 CPA 管理调用统一为 `/v8/management`，不再使用 `/v0/management` 或旧 `/usage` 网络回退。路径、原始 JSON 值、配置树、运维确认和副作用按官方 v8 契约处理，模型业务 `/v1` 协议保持独立。最低支持版为 8.0.0；后续大版本需验证契约后再纳入。详细规则与验证见 [CPA v8 API 适配与加固](features/cpa-v8-management-hardening-2026-10-14.md)。
+2026-09-28 起，QuotioPlus 仅安装、激活和运行 CPA 8.x。官方仍同时发布 7.x，因此 Atom 发布源和版本列表必须先过滤主版本，再选择“最新”版本。既有 7.x 格式的 `config.yaml` 只作为迁移输入：先备份，使用 CPA 的 `/v8/management/config` 空 PATCH 完成官方迁移，验证 v8 配置和管理接口后保留首次迁移备份；失败时恢复原文件。新配置应直接使用 `server`、`management`、`access.api-keys`、`api-keys.<provider>`、`oauth`、`requests` 与 `observability` 结构。2026-10-14 起，全部现有 CPA 管理调用统一为 `/v8/management`，不再使用 `/v0/management` 或旧 `/usage` 网络回退。路径、原始 JSON 值、配置树、运维确认和副作用按官方 v8 契约处理，模型业务 `/v1` 协议保持独立。最低支持 8.0.31，配置探测要求强 ETag。客户端密钥整表替换和隧道的远程管理开关通过 v8 条件写入；出站代理由 CPA 确认并落盘后才更新应用偏好。后续大版本需验证契约后再纳入。详细规则与验证见 [CPA v8 API 适配与加固](features/cpa-v8-management-hardening-2026-10-14.md)。
 
 1. 版本化存储和活动 `current` 链接可用，升级／回退不会删除活动版本。
 2. 代理启动、停止、健康检查、授权和模型目录正常。

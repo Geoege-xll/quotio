@@ -54,12 +54,12 @@ final class QuotaAPIKeyIsolationTests: XCTestCase {
     }
 
     func testConfirmedEditInvalidatesEarlierListSuccessAndFailure() async throws {
-        for late in [LifecycleHTTPState.Response.reply(#"["base"]"#), .replyStatus("{}", 401)] {
+        for late in [LifecycleHTTPState.Response.v8Config(#"["base"]"#), .replyStatus("{}", 401)] {
             let model = try fixture(), gate = LifecycleHTTPResponseGate()
             let started = expectation(description: "编辑前的列表已挂起")
             let (client, _) = client { request, count in
                 if count == 1 { started.fulfill(); return .deferred(gate) }
-                return request.httpMethod == "GET" ? .reply(#"["base"]"#) : .reply(#"{"status":"ok","config-version":8}"#)
+                return request.httpMethod == "GET" ? .v8Config(#"["base"]"#) : .v8Config(#"{"status":"ok","config-version":8}"#)
             }
             model.setAuthImportClientForTesting(client)
             model.apiKeys = ["base"]
@@ -79,7 +79,7 @@ final class QuotaAPIKeyIsolationTests: XCTestCase {
         let started = expectation(description: "编辑等待服务端列表")
         let (client, state) = client { _, count in
             if count == 1 { started.fulfill(); return .deferred(gate) }
-            return .reply(#"{"status":"ok","config-version":8}"#)
+            return .v8Config(#"{"status":"ok","config-version":8}"#)
         }
         model.setAuthImportClientForTesting(client)
         model.apiKeys = ["base"]
@@ -87,7 +87,7 @@ final class QuotaAPIKeyIsolationTests: XCTestCase {
         await fulfillment(of: [started], timeout: 3)
         await model.fetchAPIKeys()
         XCTAssertEqual(state.requestCount, 1)
-        gate.release(.reply(#"["base"]"#))
+        gate.release(.v8Config(#"["base"]"#))
         let added = await pending.value
         XCTAssertTrue(added)
         XCTAssertEqual(model.apiKeys, ["base", "new"])
@@ -96,16 +96,16 @@ final class QuotaAPIKeyIsolationTests: XCTestCase {
 
     /// 旧客户端在新编辑开始后返回：既不能关闭旧草稿，也不能由旧 defer 解锁新编辑。
     func testReplacedClientCannotCommitOrReleaseNewMutation() async throws {
-        for late in [LifecycleHTTPState.Response.reply(#"{"status":"ok","config-version":8}"#), .replyStatus("{}", 401)] {
+        for late in [LifecycleHTTPState.Response.v8Config(#"{"status":"ok","config-version":8}"#), .replyStatus("{}", 401)] {
             let model = try fixture(), oldGate = LifecycleHTTPResponseGate(), newGate = LifecycleHTTPResponseGate()
             let oldStarted = expectation(description: "旧编辑等待写入确认")
             let newStarted = expectation(description: "新编辑等待写入确认")
             let (oldClient, _) = client { request, _ in
-                if request.httpMethod == "GET" { return .reply(#"["base"]"#) }
+                if request.httpMethod == "GET" { return .v8Config(#"["base"]"#) }
                 oldStarted.fulfill(); return .deferred(oldGate)
             }
             let (newClient, _) = client { request, _ in
-                if request.httpMethod == "GET" { return .reply(#"["base"]"#) }
+                if request.httpMethod == "GET" { return .v8Config(#"["base"]"#) }
                 newStarted.fulfill(); return .deferred(newGate)
             }
             model.apiKeys = ["base"]
@@ -123,7 +123,7 @@ final class QuotaAPIKeyIsolationTests: XCTestCase {
             XCTAssertEqual(model.apiKeys, ["base"])
             XCTAssertEqual(model.errorMessage, "new session message")
             XCTAssertTrue(model.isMutatingAPIKeys, "旧 defer 不能释放新编辑的互斥")
-            newGate.release(.reply(#"{"status":"ok","config-version":8}"#))
+            newGate.release(.v8Config(#"{"status":"ok","config-version":8}"#))
             let newResult = await newEdit.value
             XCTAssertTrue(newResult)
             XCTAssertEqual(model.apiKeys, ["base", "new"])
@@ -137,7 +137,7 @@ final class QuotaAPIKeyIsolationTests: XCTestCase {
             let model = try fixture(), gate = LifecycleHTTPResponseGate()
             let started = expectation(description: operation + " 等待确认")
             let (client, _) = client { request, _ in
-                if request.httpMethod == "GET" { return .reply(#"["base"]"#) }
+                if request.httpMethod == "GET" { return .v8Config(#"["base"]"#) }
                 started.fulfill(); return .deferred(gate)
             }
             model.setAuthImportClientForTesting(client)
@@ -152,7 +152,7 @@ final class QuotaAPIKeyIsolationTests: XCTestCase {
             await fulfillment(of: [started], timeout: 3)
             model.modeManager.setMode(.monitor)
             model.errorMessage = "monitor message"
-            gate.release(.reply(#"{"status":"ok","config-version":8}"#))
+            gate.release(.v8Config(#"{"status":"ok","config-version":8}"#))
             let accepted = await pending.value
             XCTAssertFalse(accepted)
             XCTAssertEqual(model.apiKeys, ["base"])
@@ -191,7 +191,7 @@ final class QuotaAPIKeyIsolationTests: XCTestCase {
         let (client, _) = client { request, count in
             if request.url!.path.hasSuffix("/credentials") { return .reply(#"{"files":[]}"#) }
             if count == 2 { started.fulfill(); return .deferred(gate) }
-            return request.httpMethod == "GET" ? .reply(#"["base"]"#) : .reply(#"{"status":"ok","config-version":8}"#)
+            return request.httpMethod == "GET" ? .v8Config(#"["base"]"#) : .v8Config(#"{"status":"ok","config-version":8}"#)
         }
         model.setAuthImportClientForTesting(client)
         model.apiKeys = ["base"]
@@ -199,7 +199,7 @@ final class QuotaAPIKeyIsolationTests: XCTestCase {
         await fulfillment(of: [started], timeout: 3)
         let added = await model.addAPIKey("new")
         XCTAssertTrue(added)
-        gate.release(.reply(#"["base"]"#))
+        gate.release(.v8Config(#"["base"]"#))
         let refreshed = await pending.value
         XCTAssertFalse(refreshed, "被新编辑取代的读取不能标记本轮完成")
         XCTAssertEqual(model.apiKeys, ["base", "new"])

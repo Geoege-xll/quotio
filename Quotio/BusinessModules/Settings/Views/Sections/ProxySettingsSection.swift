@@ -110,7 +110,7 @@ struct ProxySettingsSection: View {
     }
 
     private var canApplyProxyURL: Bool {
-        guard !isSavingProxyURL && !isSaving else { return false }
+        guard isAPIAvailable, !isSavingProxyURL && !isSaving else { return false }
         guard proxyURLValidation.isValid else { return false }
         return proxyURL != savedProxyURL
     }
@@ -243,32 +243,22 @@ struct ProxySettingsSection: View {
         }
     }
 
-    /// Persists the upstream proxy URL to both UserDefaults and the running proxy instance.
-    ///
-    /// The URL is first saved to UserDefaults so it survives app restarts (used by
-    /// `CLIProxyManager.syncProxyURLInConfig()` during proxy startup), then sent to the
-    /// proxy API to take effect immediately. Only valid or empty URLs are saved.
+    /// CPA 确认保存后才更新本机额度请求使用的代理偏好；启动时以 CPA 已落盘的配置为准。
     private func saveProxyURL() async {
-        guard canApplyProxyURL else { return }
+        guard canApplyProxyURL, let apiClient = viewModel.apiClient else { return }
+        let submitted = proxyURL
+        let value = ProxyURLValidator.sanitize(submitted)
         isSavingProxyURL = true
         defer { isSavingProxyURL = false }
-
-        if proxyURL.isEmpty {
-            UserDefaults.standard.set("", forKey: "proxyURL")
-        } else if proxyURLValidation == .valid {
-            UserDefaults.standard.set(ProxyURLValidator.sanitize(proxyURL), forKey: "proxyURL")
-        }
-
-        guard let apiClient = viewModel.apiClient else { return }
         do {
-            if proxyURL.isEmpty {
+            if value.isEmpty {
                 try await apiClient.deleteProxyURL()
-                savedProxyURL = ""
-            } else if proxyURLValidation == .valid {
-                let sanitized = ProxyURLValidator.sanitize(proxyURL)
-                try await apiClient.setProxyURL(sanitized)
-                savedProxyURL = proxyURL
+            } else {
+                try await apiClient.setProxyURL(value)
             }
+            guard viewModel.apiClient === apiClient else { return }
+            UserDefaults.standard.set(value, forKey: "proxyURL")
+            savedProxyURL = submitted
         } catch {
             NSLog("[ProxySettings] Failed to save proxy URL: \(error)")
             saveError = error.localizedDescription

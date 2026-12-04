@@ -74,7 +74,7 @@ actor CompatibilityChecker {
             }
             
             // 状态码成功还需验证 v8 配置标记，避免错误服务或格式异常被当作已就绪的代理。
-            return 200...299 ~= httpResponse.statusCode && ManagementAPIClient.isV8Configuration(data)
+            return Self.supportsConditionalWrites(data, response: httpResponse)
         } catch {
             return false
         }
@@ -126,7 +126,14 @@ actor CompatibilityChecker {
             throw APIError.invalidResponse
         }
         
-        return 200...299 ~= httpResponse.statusCode && ManagementAPIClient.isV8Configuration(data)
+        return Self.supportsConditionalWrites(data, response: httpResponse)
+    }
+
+    /// 早期 v8 也返回 config-version=8。服务商和密钥编辑还需要磁盘配置的强版本。
+    private static func supportsConditionalWrites(_ data: Data, response: HTTPURLResponse) -> Bool {
+        200...299 ~= response.statusCode
+            && ManagementAPIClient.isV8Configuration(data)
+            && ManagementAPIClient.ConfigVersion(response.value(forHTTPHeaderField: "ETag")) != nil
     }
 }
 

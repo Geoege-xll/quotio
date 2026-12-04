@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.5] - 2026-12-04
+
+### build 116
+
+- 对齐 CPA v8 管理接口，将最低兼容版本设为 8.0.31。
+- 从当前 OAuth 凭据的模型注册确认别名候选，防止旧配置覆盖 CPA 运行中的客户端密钥。
+- 调整 CPA 与隧道的停止顺序，统一用量统计的 v8 路径并保留历史账本。详见 [1.1.5 发行说明](docs/releases/1.1.5.md)。
+
 ## [1.1.4] - 2026-11-30
 
 ### build 115

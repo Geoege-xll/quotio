@@ -91,11 +91,12 @@ actor ManagementAPIClient {
     // MARK: - Initialization
     
     /// Initialize for local connection (localhost)
-    init(baseURL: String, authKey: String, configuration: URLSessionConfiguration = .default) {
+    init(baseURL: String, authKey: String, configuration: URLSessionConfiguration = .default,
+         timeoutConfig: TimeoutConfig = .local) {
         self.baseURL = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         self.authKey = authKey
         self.clientId = String(UUID().uuidString.prefix(6))
-        self.timeoutConfig = .local
+        self.timeoutConfig = timeoutConfig
         
         // 复制配置以便隔离测试注入 URLProtocol，同时不修改调用方持有的配置对象。
         let config = configuration.copy() as! URLSessionConfiguration
@@ -290,6 +291,31 @@ actor ManagementAPIClient {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes]
         try await mutateConfig("/config/" + path, method: "PUT", body: encoder.encode(value))
+    }
+
+    /// 读改写使用同一份配置快照返回的强 ETag。旧服务即使能读取 v8，也没有条件写入的保证。
+    private func conditionalConfigValue(_ path: String, response: HTTPURLResponse) throws -> ConfigVersion {
+        guard response.statusCode == 200, response.url == URL(string: baseURL + path),
+              let version = ConfigVersion(response.value(forHTTPHeaderField: "ETag")) else {
+            throw APIError.invalidResponse
+        }
+        return version
+    }
+
+    private func setConditionalConfigValue<Value: Encodable>(
+        _ path: String, value: Value, version: ConfigVersion
+    ) async throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        let accepted = try await mutateConfig(path, method: "PUT", body: encoder.encode(value), ifMatch: version.etag)
+        guard ConfigVersion(accepted) != nil else { throw ProviderConfigError.receiptUnknown }
+    }
+
+    private func versionedConfiguration() async throws -> (Data, ConfigVersion) {
+        let path = "/config"
+        let (data, response) = try await makeRequestResponse(path)
+        guard Self.isV8Configuration(data) else { throw APIError.invalidResponse }
+        return (data, try conditionalConfigValue(path, response: response))
     }
 
     /// 官方配置写入必须返回 status=ok 与 config-version=8；仅收到 2xx 不足以宣称保存成功。
@@ -554,23 +580,18 @@ actor ManagementAPIClient {
         try await setConfigValue("routing/session-affinity", value: enabled)
     }
 
-    /// 文件凭据使用字段 PATCH，不下载并重新上传整个认证文件，避免覆盖刷新中的令牌。
-    /// 权重正文是整数，只修改 weight；不携带密钥、其他 metadata 或账号优先级。
-    func setAuthFileWeight(name: String, weight: Int) async throws {
-        _ = try CPAAccountWeight.parse(String(weight))
-        struct Request: Encodable { let name: String; let weight: Int }
-        try await mutateOperation("/credentials/fields", method: "PATCH",
-            body: JSONEncoder().encode(Request(name: name, weight: weight)))
-    }
-
-    /// 列表中的 weight 是非秘密元数据；读取时不下载令牌文件，并核对目标名称避免编辑错账号。
-    func fetchAuthFileWeight(name: String) async throws -> Int {
-        struct Entry: Decodable { let id: String?; let name: String; let weight: Int? }
-        struct Response: Decodable { let files: [Entry] }
-        let data = try await makeRequest(Self.authFileEndpoint("/credentials", name: name))
-        let entries = try JSONDecoder().decode(Response.self, from: data).files
-        guard let entry = entries.first(where: { $0.name == name || $0.id == name }) else { throw APIError.invalidResponse }
-        return entry.weight ?? 1
+    /// 只有实际改过远程管理的调用者才负责撤销，避免隧道退出时覆盖管理员原本启用的配置。
+    func setManagementAllowRemote(_ enabled: Bool) async throws -> Bool {
+        struct Management: Decodable {
+            let allowRemote: Bool?
+            enum CodingKeys: String, CodingKey { case allowRemote = "allow-remote" }
+        }
+        struct Config: Decodable { let management: Management? }
+        let (data, version) = try await versionedConfiguration()
+        let original = try JSONDecoder().decode(Config.self, from: data).management?.allowRemote ?? false
+        guard original != enabled else { return false }
+        try await setConditionalConfigValue("/config/management/allow-remote", value: enabled, version: version)
+        return true
     }
 
     /// 凭据调度元数据（权重与优先级）。
@@ -589,7 +610,7 @@ actor ManagementAPIClient {
         return AuthFileRoutingMetadata(weight: entry.weight ?? 1, priority: entry.priority ?? 0)
     }
 
-    /// 写入凭据调度元数据（权重与优先级）。
+    /// 使用字段 PATCH 同时保存权重和优先级，避免下载整份认证文件并覆盖刷新后的令牌。
     func setAuthFileRouting(name: String, weight: Int, priority: Int) async throws {
         _ = try CPAAccountWeight.parse(String(weight))
         _ = try CPAAccountPriority.parse(String(priority))
@@ -849,10 +870,6 @@ actor ManagementAPIClient {
         try await editClientKeys { $0 + [key] }
     }
     
-    func replaceAPIKeys(_ keys: [String]) async throws {
-        try await editClientKeys(requiresRead: false) { _ in keys }
-    }
-    
     func updateAPIKey(old: String, new: String) async throws {
         // v8 的数组 PATCH 会替换整个数组，旧版 old/new 对象不再支持。
         // 读取当前客户端密钥列表后仅替换匹配项；不触碰顶层 api-keys 中的上游凭据。
@@ -869,22 +886,31 @@ actor ManagementAPIClient {
         }
     }
     
-    func deleteAPIKeyByIndex(_ index: Int) async throws {
-        try await editClientKeys { keys in
-            guard keys.indices.contains(index) else { throw APIError.invalidResponse }
-            var updated = keys; updated.remove(at: index); return updated
-        }
-    }
-
-    /// 仅串行保护当前客户端的密钥修改，不锁住日志/额度等只读请求。
-    /// v8 没有列表元素级 CAS；其他外部客户端同时改同一列表仍应避免，这里不声称跨客户端事务。
-    private func editClientKeys(requiresRead: Bool = true, _ edit: ([String]) throws -> [String]) async throws {
+    /// 本客户端串行编辑；跨客户端并发由 CPA 用 If-Match 在写锁内校验。
+    private func editClientKeys(_ edit: ([String]) throws -> [String]) async throws {
         guard !isEditingClientKeys else { throw APIError.operationInProgress }
         isEditingClientKeys = true
         defer { isEditingClientKeys = false }
-        let current = requiresRead ? try await fetchAPIKeys() : []
+
+        let path = "/config/access/api-keys"
+        let baseline: (keys: [String], version: ConfigVersion)
+        do {
+            let (data, response) = try await makeRequestResponse(path)
+            let version = try conditionalConfigValue(path, response: response)
+            let keys = try JSONDecoder().decode([String]?.self, from: data) ?? []
+            baseline = (keys, version)
+        } catch ConfigNodeError.missing {
+            // 缺失节点的 404 没有 ETag。用配置根的值和强版本共同判定，避免把后续新增列表覆盖成空。
+            struct Access: Decodable {
+                let keys: [String]?
+                enum CodingKeys: String, CodingKey { case keys = "api-keys" }
+            }
+            struct Config: Decodable { let access: Access? }
+            let (data, revision) = try await versionedConfiguration()
+            baseline = (try JSONDecoder().decode(Config.self, from: data).access?.keys ?? [], revision)
+        }
         try Task.checkCancellation()
-        try await setConfigValue("access/api-keys", value: edit(current))
+        try await setConditionalConfigValue(path, value: edit(baseline.keys), version: baseline.version)
     }
     
     // MARK: - Proxy Version & Health

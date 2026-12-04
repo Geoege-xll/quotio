@@ -191,9 +191,9 @@ final class CPA8ManagementAPIContractTests: XCTestCase {
             if request.httpMethod == "GET" { return .reply(#"{"files":[{"id":"fixture.json","name":"fixture.json","weight":0}]}"#) }
             return .reply(#"{"status":"ok","config-version":8}"#)
         }
-        let weight = try await client.fetchAuthFileWeight(name: "fixture.json")
-        XCTAssertEqual(weight, 0)
-        try await client.setAuthFileWeight(name: "fixture.json", weight: -1)
+        let routing = try await client.fetchAuthFileRouting(name: "fixture.json")
+        XCTAssertEqual(routing.weight, 0)
+        try await client.setAuthFileRouting(name: "fixture.json", weight: -1, priority: routing.priority)
         try await client.setRoutingStrategy("weighted-round-robin")
         try await client.setSessionAffinity(false)
         var draft = CPAAdvancedSettingsDraft()
@@ -205,7 +205,7 @@ final class CPA8ManagementAPIContractTests: XCTestCase {
             "/v8/management/config"
         ])
         let body = try XCTUnwrap(try json(state.requests[1]) as? [String: Any])
-        XCTAssertEqual(Set(body.keys), ["name", "weight"])
+        XCTAssertEqual(Set(body.keys), ["name", "weight", "priority"])
         XCTAssertEqual(body["weight"] as? Int, -1)
         XCTAssertEqual(state.requests[1].method, "PATCH")
         XCTAssertEqual(try json(state.requests[2]) as? String, "weighted-round-robin")
@@ -217,14 +217,14 @@ final class CPA8ManagementAPIContractTests: XCTestCase {
             request.httpMethod == "GET" ? .reply(#"{"files":[{"name":"another.json","weight":9}]}"#)
                 : .reply(#"{"status":"error"}"#)
         }
-        do { _ = try await client.fetchAuthFileWeight(name: "fixture+tag&key.json"); XCTFail("不能借用其他账号权重") }
+        do { _ = try await client.fetchAuthFileRouting(name: "fixture+tag&key.json"); XCTFail("不能借用其他账号权重") }
         catch APIError.invalidResponse {}
         let query = URLComponents(url: state.requests[0].url, resolvingAgainstBaseURL: false)?.queryItems?.first?.value
         XCTAssertEqual(query, "fixture+tag&key.json")
-        do { try await client.setAuthFileWeight(name: "fixture.json", weight: 4); XCTFail("失败确认不能标记为成功") }
+        do { try await client.setAuthFileRouting(name: "fixture.json", weight: 4, priority: 0); XCTFail("失败确认不能标记为成功") }
         catch APIError.invalidResponse {}
         let count = state.requestCount
-        do { try await client.setAuthFileWeight(name: "fixture.json", weight: 1_000_001); XCTFail("超出权重上限") }
+        do { try await client.setAuthFileRouting(name: "fixture.json", weight: 1_000_001, priority: 0); XCTFail("超出权重上限") }
         catch CPASettingsValidationError.invalidWeight {}
         XCTAssertEqual(state.requestCount, count, "本地校验失败不得发送请求")
     }
@@ -283,8 +283,11 @@ final class CPA8ManagementAPIContractTests: XCTestCase {
             case "/v8/management/config.yaml": return .reply(projected)
             case "/v8/management/config/access/api-keys": return .reply("[]")
             case "/v1/models": return .reply(#"{"data":[{"id":"base-model"}]}"#)
-            case "/v8/management/credentials": return .reply(#"{"files":[{"name":"fixture.json","provider":"codex","disabled":false}]}"#)
-            case "/v8/management/routing/model-definitions/codex": return .reply(#"[{"id":"base-model","reasoning_levels":["high"]}]"#)
+            case "/v8/management/credentials": return .reply(#"{"files":[{"id":"fixture.json","name":"fixture.json","source":"file","provider":"codex","disabled":false}]}"#)
+            case "/v8/management/credentials/models":
+                XCTAssertEqual(request.url?.query, "name=fixture.json")
+                return .reply(#"{"models":[{"id":"base-model"}]}"#)
+            case "/v8/management/routing/model-definitions/codex": return .reply(#"{"channel":"codex","models":[{"id":"base-model","reasoning_levels":["high"]}]}"#)
             case "/v8/management/config":
                 XCTAssertEqual(request.value(forHTTPHeaderField: "If-Match"), tag.etag)
                 return .reply(#"{"status":"ok","config-version":8}"#)
@@ -305,6 +308,44 @@ final class CPA8ManagementAPIContractTests: XCTestCase {
         XCTAssertEqual(oauth?["codex"]?.first?["alias"] as? String, "base-high")
         let rules = ((body["requests"] as? [String: Any])?["payload"] as? [String: [[String: Any]]])?["override"]
         XCTAssertEqual((rules?.first?["params"] as? [String: String])?["reasoning.effort"], "high")
+    }
+
+    @MainActor
+    func testAliasSourcesUseCredentialRegistrationBeforeStaticMetadata() async throws {
+        let yaml = """
+        config-version: 8
+        server: {}
+        management: {}
+        api-keys:
+          openai-compatibility:
+            - name: Fixture API
+              models: [{name: api-only, alias: api-only}, {name: shared, alias: shared}]
+        """
+        for offline in [false, true] {
+            let (client, state) = versionedFixture(tag: nil) { request, _ in
+                switch request.url?.path {
+                case "/v8/management/config.yaml": return .reply(yaml)
+                case "/v8/management/config/access/api-keys": return .reply("[]")
+                case "/v1/models": return .reply(#"{"data":[{"id":"api-only"},{"id":"shared"},{"id":"withdrawn"}]}"#)
+                case "/v8/management/credentials":
+                    if offline { return .replyStatus("{}", 503) }
+                    return .reply(#"{"files":[{"id":"active","name":"active","source":"file","provider":"codex"},{"id":"disabled","name":"disabled","source":"file","provider":"codex","disabled":true}]}"#)
+                case "/v8/management/credentials/models":
+                    XCTAssertEqual(request.url?.query, "name=active")
+                    return .reply(#"{"models":[{"id":"shared"}]}"#)
+                case "/v8/management/routing/model-definitions/codex":
+                    return .reply(#"{"channel":"codex","models":[{"id":"api-only"},{"id":"shared","thinking":{"levels":["high"]}},{"id":"withdrawn"}]}"#)
+                default: return .fail(.unsupportedURL)
+                }
+            }
+            let service = CPAModelAliasService(client: client, isCurrent: { true })
+            let snapshot = try await service.load()
+            let oauth = snapshot.sources.filter { $0.channel == "codex" }
+            XCTAssertEqual(oauth.map(\.model), offline ? [] : ["shared"])
+            XCTAssertEqual(oauth.first?.levels, offline ? nil : ["high"])
+            XCTAssertEqual(snapshot.sources.filter { $0.kind == "openai-compatible" }.map(\.model).sorted(), ["api-only", "shared"])
+            XCTAssertEqual(state.requests.filter { $0.url.path.contains("model-definitions") }.count, offline ? 0 : 1)
+        }
     }
 
     @MainActor
@@ -507,38 +548,93 @@ final class CPA8ManagementAPIContractTests: XCTestCase {
         try await client.setProxyURL("socks5://127.0.0.1:1080")
         try await client.setRequestRetry(0)
         try await client.setMaxRetryInterval(12)
-        try await client.replaceAPIKeys(["fixture/a&b+c", "second"])
         try await client.deleteProxyURL()
         let paths = state.requests.map { $0.url.path.replacingOccurrences(of: "/v8/management/config/", with: "") }
         XCTAssertEqual(paths, ["observability/logs/debug", "observability/logs/logging-to-file", "observability/logs/request-log",
             "observability/usage/usage-statistics-enabled", "routing/strategy", "requests/proxy-url", "routing/retry/request-retry",
-            "routing/retry/max-retry-interval", "access/api-keys", "requests/proxy-url"])
+            "routing/retry/max-retry-interval", "requests/proxy-url"])
         XCTAssertEqual(try json(state.requests[0]) as? Bool, true)
         XCTAssertEqual(try json(state.requests[1]) as? Bool, false)
         XCTAssertEqual(try json(state.requests[4]) as? String, "fill-first")
         XCTAssertEqual(try json(state.requests[6]) as? Int, 0)
-        XCTAssertEqual(try json(state.requests[8]) as? [String], ["fixture/a&b+c", "second"])
         XCTAssertFalse(String(decoding: try XCTUnwrap(state.requests[5].body), as: UTF8.self).contains(#"\/"#))
         XCTAssertEqual(state.requests.last?.method, "DELETE"); XCTAssertNil(state.requests.last?.body)
         XCTAssertTrue(state.requests.dropLast().allSatisfy { $0.method == "PUT" })
     }
 
     func testClientKeyEditsReplaceOnlyTheAccessList() async throws {
+        let tag = ManagementAPIClient.ConfigVersion(rawSource: Data("fixture".utf8)).etag
         let (client, state) = fixture { request, _ in
-            request.httpMethod == "GET" ? .reply(#"["one/a+b&c","two"]"#) : .reply(#"{"status":"ok","config-version":8}"#)
+            if request.httpMethod == "GET" { return .replyWithHeaders(#"["one/a+b&c","two"]"#, ["ETag": tag]) }
+            XCTAssertEqual(request.value(forHTTPHeaderField: "If-Match"), tag)
+            return .replyWithHeaders(#"{"status":"ok","config-version":8}"#, ["ETag": tag])
         }
         try await client.addAPIKey("three")
         try await client.updateAPIKey(old: "one/a+b&c", new: "updated")
         try await client.deleteAPIKey(value: "one/a+b&c")
-        try await client.deleteAPIKeyByIndex(1)
+        try await client.deleteAPIKey(value: "two")
         let writes = state.requests.filter { $0.method == "PUT" }
         XCTAssertEqual(try writes.map { try json($0) as? [String] }, [
             ["one/a+b&c", "two", "three"], ["updated", "two"], ["two"], ["one/a+b&c"]
         ])
         XCTAssertTrue(state.requests.allSatisfy { $0.url.path == "/v8/management/config/access/api-keys" })
-        do { try await client.deleteAPIKeyByIndex(-1); XCTFail("无效索引不得发出写入") }
+        do { try await client.deleteAPIKey(value: "missing"); XCTFail("无效密钥不得发出写入") }
         catch APIError.invalidResponse { }
         XCTAssertEqual(state.requests.filter { $0.method == "PUT" }.count, 4)
+    }
+
+    func testClientKeyEditRefusesMissingVersionAndNeverReplaysConflict() async throws {
+        let tag = ManagementAPIClient.ConfigVersion(rawSource: Data("read-version".utf8)).etag
+        for missing in [false, true] {
+            let (client, state) = fixture { request, _ in
+                if request.httpMethod == "GET" {
+                    return missing ? .reply(#"["original"]"#) : .replyWithHeaders(#"["original"]"#, ["ETag": tag])
+                }
+                XCTAssertEqual(request.value(forHTTPHeaderField: "If-Match"), tag)
+                return .replyStatus(#"{"error":"precondition_failed"}"#, 412)
+            }
+            do { try await client.addAPIKey("new"); XCTFail("旧版或冲突都不能报告保存成功") }
+            catch APIError.invalidResponse { XCTAssertTrue(missing) }
+            catch ManagementAPIClient.ProviderConfigError.conflict { XCTAssertFalse(missing) }
+            XCTAssertEqual(state.requests.map(\.method), missing ? ["GET"] : ["GET", "PUT"])
+        }
+    }
+
+    func testMissingClientKeyNodeReadsAndPreservesConcurrentRootValue() async throws {
+        let tag = ManagementAPIClient.ConfigVersion(rawSource: Data("root-version".utf8)).etag
+        let accessPath = "/v8/management/config/access/api-keys"
+        let rootPath = "/v8/management/config"
+        let (client, state) = fixture { request, _ in
+            if request.httpMethod == "GET" {
+                if request.url?.path == accessPath { return .replyStatus(#"{"error":"not_found"}"#, 404) }
+                return .replyWithHeaders(#"{"config-version":8,"access":{"api-keys":["outside"]}}"#, ["ETag": tag])
+            }
+            XCTAssertEqual(request.value(forHTTPHeaderField: "If-Match"), tag)
+            return .replyWithHeaders(#"{"status":"ok","config-version":8}"#, ["ETag": tag])
+        }
+        try await client.addAPIKey("new")
+        XCTAssertEqual(state.requests.map(\.url.path), [accessPath, rootPath, accessPath])
+        XCTAssertEqual(try json(XCTUnwrap(state.requests.last)) as? [String], ["outside", "new"])
+    }
+
+    func testTunnelOnlyChangesRemoteManagementWithVerifiedConditionalWrite() async throws {
+        let tag = ManagementAPIClient.ConfigVersion(rawSource: Data("management-version".utf8)).etag
+        for wasEnabled in [false, true] {
+            let (client, state) = fixture { request, _ in
+                if request.httpMethod == "GET" {
+                    return .replyWithHeaders(wasEnabled
+                        ? #"{"config-version":8,"management":{"allow-remote":true}}"#
+                        : #"{"config-version":8,"management":{"allow-remote":false}}"#, ["ETag": tag])
+                }
+                XCTAssertEqual(request.value(forHTTPHeaderField: "If-Match"), tag)
+                return .replyWithHeaders(#"{"status":"ok","config-version":8}"#, ["ETag": tag])
+            }
+            let changed = try await client.setManagementAllowRemote(true)
+            XCTAssertEqual(changed, !wasEnabled)
+            XCTAssertEqual(state.requests.map(\.url.path), wasEnabled
+                ? ["/v8/management/config"] : ["/v8/management/config", "/v8/management/config/management/allow-remote"])
+            if !wasEnabled { XCTAssertEqual(try json(XCTUnwrap(state.requests.last)) as? Bool, true) }
+        }
     }
 
     func testOAuthProviderAndOpaqueStateQueriesUseUnifiedRoutes() async throws {
@@ -738,9 +834,11 @@ final class CPA8ManagementAPIContractTests: XCTestCase {
 
     func testConcurrentClientKeyEditIsRejectedAndCancellationReleasesTheGuard() async throws {
         let started = expectation(description: "首个密钥修改正在等待读取")
+        let tag = ManagementAPIClient.ConfigVersion(rawSource: Data("fixture".utf8)).etag
         let (client, state) = fixture { request, count in
             if count == 1 { started.fulfill(); return .hold }
-            return request.httpMethod == "GET" ? .reply(#"["one"]"#) : .reply(#"{"status":"ok","config-version":8}"#)
+            return request.httpMethod == "GET" ? .replyWithHeaders(#"["one"]"#, ["ETag": tag])
+                : .replyWithHeaders(#"{"status":"ok","config-version":8}"#, ["ETag": tag])
         }
         let pending = Task { try await client.addAPIKey("first") }
         await fulfillment(of: [started], timeout: 3)

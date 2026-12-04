@@ -49,17 +49,6 @@ nonisolated struct UsageStatisticsPresentation {
     let days: [UsageStatisticsDay]
     let models: [UsageStatisticsModel]
 
-    /// 连接状态只描述采集是否运行，不能决定已保存摘要的数据来源。
-    /// 旧版 CPA 停止或读取失败后仍保留累计值；有 legacyTotals 就保持同一口径，
-    /// 同时禁用无法应用到旧版累计值的筛选，避免拿空日账本覆盖为零。
-    func summary(legacyTotals: UsageTotals?, hasSavedData: Bool, state: UsageCollectionState)
-        -> (totals: UsageTotals, isLegacy: Bool, available: Bool) {
-        if let legacyTotals {
-            return (legacyTotals, true, true)
-        }
-        // 只有已保存过数据，或本次确认采集成功，空账本的零才具有确定含义。
-        return (totals, false, hasSavedData || state == .live)
-    }
     init(buckets: [UsageBucket], interval: DateInterval?, provider: String?, model: String?) {
         self.buckets = buckets.filter { bucket in
             // 区间右端不包含下一天凌晨，避免相邻日期统计双计。

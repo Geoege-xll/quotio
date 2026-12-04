@@ -47,28 +47,4 @@ final class UsageStatisticsPresentationTests: XCTestCase {
         XCTAssertNil(presentation.totals.averageLatencyMilliseconds)
         XCTAssertTrue(presentation.models.isEmpty)
     }
-    func testLegacySummarySurvivesStoppedAndFailedCollectionWithoutFallingBackToEmptyLedger() {
-        let legacy = UsageTotals(buckets: [bucket(8, requests: 8, tokens: 100)])
-        // 未匹配的筛选结果故意为空，复现旧版数据被错误换成日账本零值的场景。
-        let filtered = UsageStatisticsPresentation(buckets: [bucket(8)], interval: nil, provider: "missing", model: nil)
-        for state: UsageCollectionState in [.legacy, .stopped, .failed] {
-            let result = filtered.summary(legacyTotals: legacy, hasSavedData: true, state: state)
-            XCTAssertEqual(result.totals.requests, 8)
-            XCTAssertEqual(result.totals.totalTokens, 100)
-            XCTAssertTrue(result.isLegacy, "停止和失败时也必须禁用旧版不支持的筛选")
-            XCTAssertTrue(result.available)
-        }
-    }
-
-    func testQueueSummaryUsesFilteredLedgerAndDistinguishesUnknownFromConfirmedZero() {
-        let filtered = UsageStatisticsPresentation(buckets: [bucket(8, requests: 3, tokens: 40)], interval: nil, provider: nil, model: nil)
-        let saved = filtered.summary(legacyTotals: nil, hasSavedData: true, state: .stopped)
-        XCTAssertFalse(saved.isLegacy)
-        XCTAssertTrue(saved.available)
-        XCTAssertEqual(saved.totals.totalTokens, 40)
-        let empty = UsageStatisticsPresentation(buckets: [], interval: nil, provider: nil, model: nil)
-        XCTAssertFalse(empty.summary(legacyTotals: nil, hasSavedData: false, state: .failed).available)
-        XCTAssertTrue(empty.summary(legacyTotals: nil, hasSavedData: false, state: .live).available)
-    }
-
 }

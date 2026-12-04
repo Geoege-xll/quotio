@@ -32,7 +32,15 @@ final class LifecycleHTTPResponseGate: @unchecked Sendable {
 /// 只截获注入 URLProtocol 的测试会话，不参与应用运行或连接真实 CPA。
 /// 每个测试使用独立主机名和状态，锁只保护 URLProtocol 的跨线程回调记录。
 final class LifecycleHTTPState: @unchecked Sendable {
-    enum Response { case reply(String), replyStatus(String, Int), fail(URLError.Code), redirect(String), hold, deferred(LifecycleHTTPResponseGate) }
+    enum Response {
+        case reply(String), replyWithHeaders(String, [String: String]), replyStatus(String, Int)
+        case fail(URLError.Code), redirect(String), hold, deferred(LifecycleHTTPResponseGate)
+
+        /// 条件提交用的离线响应。竞态夹具可继续控制到达顺序，同时返回正式 v8 配置头。
+        static func v8Config(_ body: String) -> Self {
+            .replyWithHeaders(body, ["ETag": "\"" + String(repeating: "a", count: 64) + "\""])
+        }
+    }
     private let lock = NSLock()
     private var count = 0
     /// 记录实际 URLSession 请求的契约，正文在流还可读时复制，供独立 v8 契约用例检查。
@@ -93,6 +101,11 @@ final class LifecycleHTTPProtocol: URLProtocol, @unchecked Sendable {
         case .reply(let body), .replyStatus(let body, 200):
             client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200,
                 httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data(body.utf8))
+            client?.urlProtocolDidFinishLoading(self)
+        case .replyWithHeaders(let body, let headers):
+            client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200,
+                httpVersion: nil, headerFields: headers)!, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: Data(body.utf8))
             client?.urlProtocolDidFinishLoading(self)
         case .replyStatus(let body, let status):

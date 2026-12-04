@@ -527,11 +527,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // AppKit 的延迟退出会同步进入嵌套事件循环。若菜单从主队列发起退出，
         // MainActor 收尾可能一直得不到执行。先返回当前退出请求，保留事件循环，
-        // 并行等待两份有界清理完成后，再从主运行循环提交唯一一次退出。
+        // 隧道先用在线 CPA 管理接口还原远程访问，随后停止 CPA，再提交唯一一次退出。
         Task { @MainActor in
-            async let stopTunnel: Void = TunnelManager.shared.shutdownForApplicationExit()
+            await TunnelManager.shared.shutdownForApplicationExit()
             await CLIProxyManager.shared.shutdownForApplicationExit()
-            await stopTunnel
             terminationState = .ready
             RunLoop.main.perform(inModes: [.common]) {
                 MainActor.assumeIsolated {

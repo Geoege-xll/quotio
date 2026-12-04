@@ -79,9 +79,9 @@ nonisolated struct ProxyVersionInfo: Sendable, Identifiable, Equatable {
 
     var id: String { version }
 
-    /// CPA 的最低支持版本为 8.0.0；仅激活已验证 v8 管理契约的 8.x 系列。
+    /// 8.0.31 起，CPA v8 配置接口支持 ETag 与 If-Match 条件写入。
     /// 后续大版本需要重新验证管理协议，不能仅因为版本号更大就自动当成兼容版本。
-    static let minimumSupportedVersion = "8.0.0"
+    static let minimumSupportedVersion = "8.0.31"
 
     /// 解析完整的主/次/补丁版本，拒绝 8、8beta、80.x 或负数等不完整声明。
     var isSupportedMajorVersion: Bool {
@@ -89,7 +89,9 @@ nonisolated struct ProxyVersionInfo: Sendable, Identifiable, Equatable {
         let core = normalized.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false).first?.split(separator: ".", omittingEmptySubsequences: false) ?? []
         guard core.count == 3, core.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isNumber) }),
               let major = Int(core[0]), let minor = Int(core[1]), let patch = Int(core[2]) else { return false }
-        return major == 8 && minor >= 0 && patch >= 0
+        guard major == 8, minor >= 0, patch >= 0 else { return false }
+        let minimum = Self.minimumSupportedVersion.split(separator: ".").compactMap { Int($0) }
+        return ![major, minor, patch].lexicographicallyPrecedes(minimum)
     }
     
     /// Create from GitHub release and compatible asset.

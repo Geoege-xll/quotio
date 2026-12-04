@@ -22,6 +22,9 @@ final class TunnelManager {
     private var monitorTask: Task<Void, Never>?
     private var isShuttingDown = false
     private var tunnelRequestId: UInt64 = 0
+    // 启停可能在 CPA 回执前交错。关闭流程等待同一请求，并只撤销隧道自己启用的设置。
+    @ObservationIgnored private var remoteManagement: Task<ManagementAPIClient?, Error>?
+    @ObservationIgnored private var remoteRestoration: Task<String?, Never>?
     private var startTimeoutTask: Task<Void, Never>?
     private let startTimeoutSeconds: TimeInterval = 30
     private var lastPort: UInt16 = 0
@@ -71,12 +74,37 @@ final class TunnelManager {
         cancelStartTimeout()
         
         do {
-            CLIProxyManager.shared.updateConfigAllowRemote(true)
+            if let failure = await restoreRemoteManagement() { throw TunnelError.startFailed(failure) }
+            guard tunnelRequestId == currentRequestId, !isShuttingDown else { return }
+            let proxy = CLIProxyManager.shared
+            guard proxy.proxyStatus.running, proxy.port == port else {
+                throw TunnelError.startFailed("settings.proxy.startToConfigureAdvanced".localized())
+            }
+            let session = proxy.runtimeSessionID
+            // 停止 CPA 或退出时必须在进程终止前还原；本机管理请求不走外部代理或长时间退避。
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.connectionProxyDictionary = [:]
+            let client = ManagementAPIClient(baseURL: proxy.managementURL, authKey: proxy.managementKey,
+                configuration: configuration, timeoutConfig: .init(requestTimeout: 2, resourceTimeout: 3, maxRetries: 0))
+            let preparation = Task<ManagementAPIClient?, Error> {
+                do {
+                    if try await client.setManagementAllowRemote(true) { return client }
+                    await client.invalidate()
+                    return nil
+                } catch {
+                    await client.invalidate()
+                    throw error
+                }
+            }
+            remoteManagement = preparation
+            _ = try await preparation.value
+            guard tunnelRequestId == currentRequestId, !isShuttingDown else { return }
+            guard proxy.proxyStatus.running, proxy.runtimeSessionID == session else { throw CancellationError() }
 
             try await service.start(port: port, binaryPath: binaryPath) { [weak self] url in
                 Task { @MainActor in
                     guard let self = self else { return }
-                    guard self.tunnelRequestId == currentRequestId else {
+                    guard self.tunnelRequestId == currentRequestId, self.tunnelState.status == .starting else {
                         NSLog("[TunnelManager] Ignoring stale callback for request %llu (current: %llu)", currentRequestId, self.tunnelRequestId)
                         return
                     }
@@ -96,25 +124,25 @@ final class TunnelManager {
             scheduleStartTimeout(requestId: currentRequestId)
             startMonitoring()
             
-        } catch let error as TunnelError {
-            guard tunnelRequestId == currentRequestId else { return }
-            tunnelState.status = .error
-            tunnelState.errorMessage = error.localizedMessage
-            cancelStartTimeout()
-            CLIProxyManager.shared.updateConfigAllowRemote(false)
-            NSLog("[TunnelManager] Failed to start tunnel: %@", error.localizedMessage)
         } catch {
             guard tunnelRequestId == currentRequestId else { return }
-            tunnelState.status = .error
-            tunnelState.errorMessage = error.localizedDescription
             cancelStartTimeout()
-            CLIProxyManager.shared.updateConfigAllowRemote(false)
-            NSLog("[TunnelManager] Failed to start tunnel: %@", error.localizedDescription)
+            let restorationError = await restoreRemoteManagement()
+            guard tunnelRequestId == currentRequestId else { return }
+            tunnelState.status = .error
+            let startError = (error as? TunnelError)?.localizedMessage ?? error.localizedDescription
+            tunnelState.errorMessage = restorationError ?? startError
+            NSLog("[TunnelManager] Failed to start tunnel: %@", startError)
         }
     }
     
     func stopTunnel() async {
-        guard !isShuttingDown, tunnelState.status == .active || tunnelState.status == .starting else { return }
+        if isShuttingDown || tunnelState.status == .stopping {
+            await service.stop()
+            _ = await restoreRemoteManagement()
+            return
+        }
+        guard tunnelState.status == .active || tunnelState.status == .starting || remoteManagement != nil else { return }
 
         tunnelRequestId &+= 1
         let currentRequestId = tunnelRequestId
@@ -125,10 +153,13 @@ final class TunnelManager {
         stopMonitoring()
         
         await service.stop()
+        let restorationError = await restoreRemoteManagement()
         guard tunnelRequestId == currentRequestId else { return }
-        CLIProxyManager.shared.updateConfigAllowRemote(false)
-
         tunnelState.reset()
+        if let restorationError {
+            tunnelState.status = .error
+            tunnelState.errorMessage = restorationError
+        }
         NSLog("[TunnelManager] Tunnel stopped")
     }
     
@@ -154,16 +185,35 @@ final class TunnelManager {
         cancelAutoRestart()
         stopMonitoring()
 
-        let wasUsingRemoteAccess = tunnelState.status == .active || tunnelState.status == .starting
-            || tunnelState.status == .stopping
         await service.shutdownForApplicationExit()
-        if wasUsingRemoteAccess {
-            CLIProxyManager.shared.updateConfigAllowRemote(false)
+        if let failure = await restoreRemoteManagement() {
+            NSLog("[TunnelManager] CPA remote management could not be restored: %@", failure)
         }
         tunnelState.reset()
     }
 
     // MARK: - Process Monitoring
+
+    /// 停止、超时和退出可同时要求还原。共用当前回执，失败时保留本次变更以便后续重试。
+    private func restoreRemoteManagement() async -> String? {
+        if let remoteRestoration { return await remoteRestoration.value }
+        guard let remoteManagement else { return nil }
+        let restoration = Task<String?, Never> {
+            guard let client = try? await remoteManagement.value else { return nil }
+            do {
+                _ = try await client.setManagementAllowRemote(false)
+                await client.invalidate()
+                return nil
+            } catch {
+                return error.localizedDescription
+            }
+        }
+        remoteRestoration = restoration
+        let failure = await restoration.value
+        if failure == nil { self.remoteManagement = nil }
+        remoteRestoration = nil
+        return failure
+    }
     
     private func startMonitoring() {
         stopMonitoring()
@@ -183,11 +233,14 @@ final class TunnelManager {
                 let currentStatus = self.tunnelState.status
                 
                 if !isRunning && (currentStatus == .active || currentStatus == .starting) {
-                    self.tunnelState.status = .error
-                    self.tunnelState.errorMessage = "tunnel.error.unexpectedExit".localized()
-                    CLIProxyManager.shared.updateConfigAllowRemote(false)
+                    let requestId = self.tunnelRequestId
+                    self.tunnelState.status = .stopping
                     NSLog("[TunnelManager] Tunnel process exited unexpectedly")
                     await self.service.stop()
+                    let failure = await self.restoreRemoteManagement()
+                    guard requestId == self.tunnelRequestId else { return }
+                    self.tunnelState.status = .error
+                    self.tunnelState.errorMessage = failure ?? "tunnel.error.unexpectedExit".localized()
                     self.scheduleAutoRestart()
                     break
                 }
@@ -212,11 +265,13 @@ final class TunnelManager {
             guard !Task.isCancelled else { return }
             guard self.tunnelRequestId == requestId else { return }
             guard self.tunnelState.status == .starting else { return }
-            self.tunnelState.status = .error
-            self.tunnelState.errorMessage = "tunnel.error.startTimeout".localized()
-            CLIProxyManager.shared.updateConfigAllowRemote(false)
+            self.tunnelState.status = .stopping
             NSLog("[TunnelManager] Tunnel start timed out after %.0f seconds", self.startTimeoutSeconds)
             await self.service.stop()
+            let failure = await self.restoreRemoteManagement()
+            guard self.tunnelRequestId == requestId else { return }
+            self.tunnelState.status = .error
+            self.tunnelState.errorMessage = failure ?? "tunnel.error.startTimeout".localized()
         }
     }
 

@@ -9,11 +9,22 @@ nonisolated enum AgentModelSourceCatalog {
         let platform: String
         let account: String?
         let models: [AuthFileModelInfo]
+        // 仅记录可证实的 OAuth 渠道，避免把 API Key 的注册当成 OAuth 别名的依据。
+        var oauthChannel: String? = nil
     }
 
     @concurrent
     static func enrich(_ selection: AgentModelCatalogService.Selection, client: ManagementAPIClient) async throws
         -> AgentModelCatalogService.Selection {
+        let snapshot = try await runtimeRegistrations(client: client)
+        // 即使已扫描所有返回的凭据，v8.1.8 也可能不列出配置内 API Key；不能据此标注某一账号独占。
+        return projecting(selection, registrations: snapshot.registrations, complete: snapshot.complete,
+                          includesAllRuntimeSources: false)
+    }
+
+    /// 模型归属和 OAuth 别名复用同一轮凭据注册读取，并分别使用自己的投影规则。
+    @concurrent
+    static func runtimeRegistrations(client: ManagementAPIClient) async throws -> (registrations: [Registration], complete: Bool) {
         let allFiles = try await client.fetchAuthFiles()
         let files = allFiles.filter { !$0.disabled && !$0.unavailable }
         var registrations: [Registration] = []
@@ -32,10 +43,13 @@ nonisolated enum AgentModelSourceCatalog {
                     group.addTask {
                         do {
                             let models = try await client.fetchAuthFileModels(name: file.id)
+                            let accountType = file.accountType?.lowercased().replacingOccurrences(of: "_", with: "-")
+                            let oauthChannel = file.runtimeOnly != true && accountType != "api-key"
+                                && (file.source == "file" || accountType == "oauth") ? file.provider : nil
                             return Registration(credentialID: file.id, platform: file.provider,
                                 account: [file.email, file.label, file.account].compactMap { $0 }
                                     .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty },
-                                models: models)
+                                models: models, oauthChannel: oauthChannel)
                         } catch is CancellationError { throw CancellationError() }
                         catch { return nil }
                     }
@@ -47,8 +61,7 @@ nonisolated enum AgentModelSourceCatalog {
             complete = complete && results.allSatisfy { $0 != nil }
             registrations += results.compactMap { $0 }
         }
-        // 即使已扫描所有返回的凭据，v8.1.8 也可能不列出配置内 API Key；不能据此标注某一账号独占。
-        return projecting(selection, registrations: registrations, complete: complete, includesAllRuntimeSources: false)
+        return (registrations, complete)
     }
 
     /// 精确匹配注册 ID，不按 owned_by、模型名称或账号邮箱推断支持关系。

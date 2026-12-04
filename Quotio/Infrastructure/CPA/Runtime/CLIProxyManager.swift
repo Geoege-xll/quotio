@@ -56,6 +56,12 @@ final class CLIProxyManager {
     /// 每次启停都会更换会话，供目录请求识别快速重启前的过期响应。
     private(set) var runtimeSessionID = UUID()
     #if DEBUG
+    /// 只给隔离生命周期用例登记其自己启动的子进程，避免为测试启动真实代理。
+    func setOwnedProcessForTesting(_ process: Process) {
+        self.process = process
+        proxyStatus.running = process.isRunning
+    }
+
     /// 仅供离线会话回归在测试宿主内设置状态样本；不创建／停止进程，不改磁盘配置或真实网络连接。
     /// 两个私有 setter 仍由原类型维护；用例必须保存并恢复原值，正常应用流程不调用此入口。
     func setRuntimeStateForTesting(running: Bool, sessionID: UUID) {
@@ -387,39 +393,6 @@ final class CLIProxyManager {
         return true
     }
     
-    func updateConfigAllowRemote(_ enabled: Bool) {
-        if hasV8Section("management") {
-            updateV8Config(path: ["management", "allow-remote"], value: enabled)
-            return
-        }
-        updateConfigValue(pattern: #"allow-remote:\s*(true|false)"#, replacement: "allow-remote: \(enabled)")
-    }
-
-    func updateConfigProxyURL(_ url: String?) {
-        if hasV8Section("requests") {
-            updateV8Config(path: ["requests", "proxy-url"], value: url?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
-            restartProxyIfRunning()
-            return
-        }
-        guard FileManager.default.fileExists(atPath: configPath),
-              var content = try? String(contentsOfFile: configPath, encoding: .utf8) else { return }
-
-        let proxyValue = url?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-
-        if let range = content.range(of: #"(?m)^proxy-url:[^\n]*$"#, options: .regularExpression) {
-            // 旧布局只允许更改根级全局代理；密钥条目里的同名字段属于单密钥代理。
-            content.replaceSubrange(range, with: "proxy-url: \"\(proxyValue)\"")
-            try? content.write(toFile: configPath, atomically: true, encoding: .utf8)
-        } else {
-            if let portRange = content.range(of: #"(?m)^port:[^\n]*\n"#, options: .regularExpression) {
-                content.insert(contentsOf: "proxy-url: \"\(proxyValue)\"\n", at: portRange.upperBound)
-                try? content.write(toFile: configPath, atomically: true, encoding: .utf8)
-            }
-        }
-
-        restartProxyIfRunning()
-    }
-
     // MARK: - Workarounds
 
     /// Applies a workaround to force the primary Google API URL in all auth files.
@@ -589,30 +562,6 @@ final class CLIProxyManager {
             try? await start()
             throw error
         }
-    }
-    
-    /// Synchronizes the proxy URL from UserDefaults into the config.yaml file.
-    ///
-    /// If no local preference has been set (i.e., the user has never saved a proxy URL from the UI),
-    /// this method returns early to preserve any value configured via the management web UI or
-    /// direct config.yaml editing. Once the user sets a value through the app, UserDefaults becomes
-    /// the source of truth and its value is written to config.yaml on each proxy start.
-    private func syncProxyURLInConfig() {
-        // If no local preference exists, keep config.yaml as-is (it may be set via management UI).
-        guard UserDefaults.standard.object(forKey: "proxyURL") != nil else {
-            return
-        }
-
-        let savedURL = UserDefaults.standard.string(forKey: "proxyURL") ?? ""
-        
-        guard !savedURL.isEmpty else {
-            updateConfigProxyURL(nil)
-            return
-        }
-        
-        let sanitized = ProxyURLValidator.sanitize(savedURL)
-        let isValid = ProxyURLValidator.validate(sanitized) == .valid
-        updateConfigProxyURL(isValid ? sanitized : nil)
     }
     
     /// 只接受运行中本机 CPA 的精确客户端目录地址；URL 相似、隧道或尚未完成的密钥刷新都不能授权无认证读取。
@@ -963,7 +912,7 @@ final class CLIProxyManager {
         }
         // 配置迁移到 v8 后不能再使用 v7 二进制启动；先校验版本，避免旧内核误读新配置。
         guard let currentVersion, ProxyVersionInfo(version: currentVersion, sha256: "").isSupportedMajorVersion else {
-            throw ProxyError.networkError("QuotioPlus 现在仅支持 CLIProxyAPI 8.x，请先安装并激活 8.x 版本")
+            throw ProxyError.networkError("请先安装并激活 CLIProxyAPI \(ProxyVersionInfo.minimumSupportedVersion) 或更新的 8.x 版本")
         }
         
         if resetCrashRecoveryState {
@@ -1156,13 +1105,6 @@ final class CLIProxyManager {
             guard self.process === process, ProxyProcessOwnership.ownsLoopbackListener(process, port: startingPort) else {
                 throw ProxyError.startupFailed
             }
-            // 全局代理偏好在官方迁移之后才写入 requests.proxy-url。
-            // 旧配置里的单密钥 proxy-url 不能在备份之前被无锚点文本替换。
-            syncProxyURLInConfig()
-            guard !configWriteFailed else {
-                throw ProxyError.networkError("CPA 8 全局代理配置更新失败，请检查 config.yaml 的字段结构")
-            }
-            
             NSLog("[CLIProxyManager] Proxy started on port \(startingPort)")
             
             proxyStatus.running = true
@@ -1266,7 +1208,7 @@ final class CLIProxyManager {
         }
     }
     
-    func stop() {
+    func stop(beforeProcessExit: (@MainActor () async -> Void)? = nil) {
         // 即便实际清理尚未结束，每次新的停止意图都必须取消自动恢复，并否决
         // 正在等待 stopTask 的启动请求；仅底层进程清理需要去重。
         cancelCrashRestart()
@@ -1275,10 +1217,10 @@ final class CLIProxyManager {
         stopHealthMonitor()
         terminateAuthProcess()
         guard !isStopping else { return }
-        beginOwnedProcessStop()
+        beginOwnedProcessStop(beforeProcessExit: beforeProcessExit)
     }
 
-    private func beginOwnedProcessStop() {
+    private func beginOwnedProcessStop(beforeProcessExit: (@MainActor () async -> Void)? = nil) {
         let currentProcess = process
         process = nil
         proxyStatus.running = false
@@ -1286,6 +1228,8 @@ final class CLIProxyManager {
         isStopping = true
         // 先移交进程对象再开始清理，旧回调不会修改运行状态。任务不持有端口，也无权终止其他进程。
         stopTask = Task { @MainActor [weak self] in
+            // 隧道需要用仍在线的管理接口还原配置。新启动继续等同一个停止任务完成。
+            await beforeProcessExit?()
             await Task.detached(priority: .userInitiated) {
                 await ProxyProcessOwnership.terminate(currentProcess)
             }.value

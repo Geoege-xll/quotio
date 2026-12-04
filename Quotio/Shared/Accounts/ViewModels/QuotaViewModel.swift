@@ -941,15 +941,11 @@ final class QuotaViewModel {
         proxyRecoveryTask = nil
         stopQuotaAutoRefresh()
 
-        if tunnelManager.tunnelState.isActive || tunnelManager.tunnelState.status == .starting {
-            Task { @MainActor in
-                await tunnelManager.stopTunnel()
-            }
-        }
-        
         // 停止代理同步结束本地 OAuth 生命周期，后续迟到的授权响应不能重新打开旧弹窗。
         cpaOAuthSession.cancel()
-        proxyManager.stop()
+        proxyManager.stop { [tunnelManager] in
+            await tunnelManager.stopTunnel()
+        }
         // 停止后保留原 CPA 规范键及上次成功时间；不重键到本机文件，也不派生替代刷新。
         restartWarmupScheduler()
         notifyQuotaDataChanged()

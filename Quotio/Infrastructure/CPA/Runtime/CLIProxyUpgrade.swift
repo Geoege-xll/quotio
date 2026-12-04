@@ -282,7 +282,7 @@ extension CLIProxyManager {
     func performManagedUpgrade(to version: ProxyVersionInfo) async throws {
         guard !isShuttingDown else { throw CancellationError() }
         guard version.isSupportedMajorVersion else {
-            throw ProxyUpgradeError.dryRunFailed("QuotioPlus 现在仅支持 CLIProxyAPI 8.x")
+            throw ProxyUpgradeError.dryRunFailed("需要 CLIProxyAPI \(ProxyVersionInfo.minimumSupportedVersion) 或更新的 8.x 版本")
         }
         guard !isDownloading, managerState == .active || managerState == .idle else {
             throw ProxyUpgradeError.dryRunFailed("Cannot upgrade while in \(managerState) state")

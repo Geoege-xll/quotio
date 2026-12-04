@@ -17,15 +17,10 @@ struct CPAUsageStatisticsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
-            if let legacy = store.legacyTotals {
-                // 旧版服务只有进程累计值，不假装支持日期筛选，也不拿空明细覆盖已有总量。
-                CPALegacyUsageOverview(totals: legacy)
-            } else {
-                CPAUsageDashboardContent(store: store, selection: $selection,
-                                         totalAccounts: totalAccounts, readyAccounts: readyAccounts,
-                                         model: dashboardModel, isCompact: isCompact, isActive: isActive,
-                                         availableWidth: availableWidth, onHeatmapHover: onHeatmapHover)
-            }
+            CPAUsageDashboardContent(store: store, selection: $selection,
+                                     totalAccounts: totalAccounts, readyAccounts: readyAccounts,
+                                     model: dashboardModel, isCompact: isCompact, isActive: isActive,
+                                     availableWidth: availableWidth, onHeatmapHover: onHeatmapHover)
             CPAUsageCollectionStatus(store: store)
         }
     }
@@ -47,7 +42,6 @@ struct CPADashboardCommonFilters: View {
         let currentOptions = model.result(forResetRevision: revision)?.summary
         CPAUsageFilterCard(selection: $selection, options: currentOptions ?? (recentOptions?.revision == revision ? recentOptions?.page : nil),
                            dimension: $controls.dimension, metric: $controls.metric,
-                           isAvailable: store.legacyTotals == nil,
                            loadOptions: { try await store.queryFilterOptions() }) { draft in
             // 三份现有状态在同一个同步 SwiftUI 事务内提交；没有 await 或额外刷新调用，
             // 下游 task(id:) 只接收本次应用完成后的完整查询，草稿输入不会逐项触发请求。
@@ -274,18 +268,6 @@ private struct CPAUsageDistributionRow: View {
                 .font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 52, alignment: .trailing)
         }
         .padding(.vertical, 3).contentShape(Rectangle()).accessibilityElement(children: .combine)
-    }
-}
-
-private struct CPALegacyUsageOverview: View {
-    let totals: UsageTotals
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Label("usage.cpa.legacyScope".localized(), systemImage: "info.circle").font(.caption)
-            UsageStatisticsSummary(totals: totals, available: true, modelCount: nil,
-                unavailableMetrics: ["usage.inputTokens", "usage.outputTokens", "usage.cachedTokens", "usage.reasoningTokens"])
-            Text("usage.cpa.requests".localized() + ": " + totals.requests.formatted()).monospacedDigit()
-        }
     }
 }
 
