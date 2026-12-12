@@ -20,9 +20,8 @@ final class AntigravityProcessManager {
         "com.google.antigravity",           // Official Google release
         "com.todesktop.230313mzl4w4u92"     // ToDesktop wrapped version
     ]
-    private static let appName = "Antigravity"
-    private static let terminationTimeout: TimeInterval = 20.0
-    private static let forceKillTimeout: TimeInterval = 3.0
+    private static let terminationTimeout: Duration = .seconds(20)
+    private static let forceKillTimeout: Duration = .seconds(3)
     
     // MARK: - Singleton
     
@@ -47,100 +46,52 @@ final class AntigravityProcessManager {
     
     // MARK: - Process Control
     
-    /// Gracefully terminate Antigravity IDE
-    /// - Returns: true if successfully terminated, false if force kill was needed
-    @discardableResult
-    func terminate() async -> Bool {
-        let apps = runningInstances()
-        guard !apps.isEmpty else { return true }
-        
-        // Send SIGTERM (graceful termination)
-        for app in apps {
-            app.terminate()
-        }
-        
-        // Wait for graceful termination
-        let gracefullyTerminated = await waitForTermination(timeout: Self.terminationTimeout)
-        
-        if gracefullyTerminated {
-            // Also kill any remaining helper processes
-            await killHelperProcesses()
-            return true
-        }
-        
-        // Force kill if still running
-        for app in apps {
-            app.forceTerminate()
-        }
-        
-        // Wait for force termination
-        _ = await waitForTermination(timeout: Self.forceKillTimeout)
-        
-        // Kill any orphaned helper processes that may still hold database locks
-        await killHelperProcesses()
-        
-        return false
-    }
-    
-    /// Terminate Antigravity and any helper processes, even if the main app is not running
+    /// 只关闭本轮通过 Bundle ID 找到的 IDE 及其应用包中已确认的辅助实例。
+    /// 没有主进程时无法证明辅助进程的归属，交给 SQLite 自己检测锁并限时重试。
     @discardableResult
     func terminateAllProcesses() async -> Bool {
-        let terminated = await terminate()
-        await killHelperProcesses()
-        return terminated
-    }
-    
-    // ════════════════════════════════════════════════════════════════════════
-    // MARK: - Helper Process Cleanup
-    // ════════════════════════════════════════════════════════════════════════
-    
-    /// Kill all Antigravity helper processes that may hold database locks.
-    /// Executes blocking operations on a detached task to avoid blocking MainActor.
-    /// Compatible with macOS 14+, 15+, 26+.
-    private func killHelperProcesses() async {
-        let helperPatterns = [
-            "Antigravity Helper",
-            "Antigravity Helper (GPU)",
-            "Antigravity Helper (Plugin)",
-            "Antigravity Helper (Renderer)"
-        ]
-
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            Task.detached(priority: .userInitiated) {
-                // Method 1: Use killall for each helper pattern (most reliable)
-                for pattern in helperPatterns {
-                    let killall = Process()
-                    killall.executableURL = URL(fileURLWithPath: "/usr/bin/killall")
-                    killall.arguments = ["-9", pattern, "-t", "2"]  // -t 2s timeout
-                    killall.standardOutput = FileHandle.nullDevice
-                    killall.standardError = FileHandle.nullDevice
-                    try? killall.run()
-                    killall.waitUntilExit()
-                }
-
-                // Method 2: Use pkill as fallback (catches any remaining)
-                let pkill = Process()
-                pkill.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-                pkill.arguments = ["-9", "-f", "Antigravity Helper"]
-                pkill.standardOutput = FileHandle.nullDevice
-                pkill.standardError = FileHandle.nullDevice
-                try? pkill.run()
-                pkill.waitUntilExit()
-
-                continuation.resume()
-            }
+        guard !Task.isCancelled else { return false }
+        let apps = runningInstances()
+        guard !apps.isEmpty else { return true }
+        let roots = apps.compactMap(\.bundleURL)
+        let helpers = NSWorkspace.shared.runningApplications.filter { helper in
+            guard let executable = helper.executableURL else { return false }
+            return roots.contains { Self.isBundledHelper(executable, inside: $0) }
         }
 
-        try? await Task.sleep(nanoseconds: 200_000_000) // 200ms
+        for app in apps where !Task.isCancelled { app.terminate() }
+        let graceful = await waitForTermination(timeout: Self.terminationTimeout)
+        if !graceful {
+            guard !Task.isCancelled else { return false }
+            for app in apps where !app.isTerminated && !Task.isCancelled { app.forceTerminate() }
+            guard await waitForTermination(timeout: Self.forceKillTimeout) else { return false }
+        }
+
+        // 仅向退出前记录的实例发送正常退出请求。不能按进程名或命令行匹配其他安装、
+        // 新启动的 IDE 或用户恰好正在编辑同名文件的终端。
+        guard !Task.isCancelled, !isRunning() else { return false }
+        for helper in helpers where !helper.isTerminated && !Task.isCancelled { helper.terminate() }
+        return graceful && !Task.isCancelled
     }
-    
+
+    nonisolated static func isBundledHelper(_ executable: URL, inside app: URL) -> Bool {
+        let name = executable.lastPathComponent
+        guard ["Antigravity Helper", "Antigravity Helper (GPU)", "Antigravity Helper (Plugin)",
+               "Antigravity Helper (Renderer)"].contains(name) else { return false }
+        let expected = app.resolvingSymlinksInPath().standardizedFileURL
+            .appendingPathComponent("Contents/Frameworks/\(name).app/Contents/MacOS/\(name)")
+        // 仅解析实际路径，预期路径不跟随包内跳到外部的符号链接。
+        return executable.resolvingSymlinksInPath().standardizedFileURL.path == expected.path
+    }
+
     /// Wait for all instances to terminate
     /// - Parameter timeout: Maximum time to wait
     /// - Returns: true if terminated, false if timeout or cancelled
-    private func waitForTermination(timeout: TimeInterval) async -> Bool {
-        let startTime = Date()
+    private func waitForTermination(timeout: Duration) async -> Bool {
+        // 只测量经过的时长，用户校时不应缩短正常退出的宽限时间。
+        let deadline = ContinuousClock.now.advanced(by: timeout)
 
-        while Date().timeIntervalSince(startTime) < timeout {
+        while ContinuousClock.now < deadline {
             if Task.isCancelled {
                 return false
             }

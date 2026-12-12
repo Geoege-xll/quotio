@@ -8,49 +8,11 @@
 
 import Foundation
 
-/// API fetch result type
-nonisolated enum ClaudeAPIResult: Sendable {
-    case success(ClaudeCodeQuotaInfo)
-    case authenticationError  // Token expired or invalid - needs re-authentication
+/// 只把已解析的额度交给缓存层。访问令牌及用户标识不随解析结果跨层传递。
+nonisolated private enum ClaudeAPIResult: Sendable {
+    case success(ProviderQuotaData)
+    case authenticationError
     case otherError
-}
-
-/// Quota data from Claude Code OAuth API
-nonisolated struct ClaudeCodeQuotaInfo: Sendable {
-    let accessToken: String?
-    let email: String?
-
-    /// Usage quotas from OAuth API
-    let fiveHour: QuotaUsage?
-    let sevenDay: QuotaUsage?
-    let sevenDaySonnet: QuotaUsage?
-    let sevenDayOpus: QuotaUsage?
-    let extraUsage: ExtraUsage?
-    /// 两条获取路径共用完整窗口解析，兼容既有调用者构造的旧四窗口快照。
-    var parsedModels: [ModelQuota]? = nil
-
-    struct QuotaUsage: Sendable {
-        let utilization: Double  // Percentage used (0-100)
-        let resetsAt: String     // ISO8601 date string
-
-        /// Remaining percentage (100 - utilization), clamped to 0-100
-        var remaining: Double {
-            max(0, min(100, 100 - utilization))
-        }
-    }
-
-    struct ExtraUsage: Sendable {
-        let isEnabled: Bool
-        let monthlyLimit: Double?
-        let usedCredits: Double?
-        let utilization: Double?
-
-        /// Remaining percentage for extra usage, clamped to 0-100
-        var remaining: Double? {
-            guard let util = utilization else { return nil }
-            return max(0, min(100, 100 - util))
-        }
-    }
 }
 
 /// Fetches quota from Claude auth files using OAuth API
@@ -80,7 +42,7 @@ actor ClaudeCodeQuotaFetcher {
     private var quotaCache: [String: CachedQuota] = [:]
 
     /// Cache TTL: 5 minutes
-    private let cacheTTL: TimeInterval = 300
+    private let cacheTTL: Duration = .seconds(300)
 
     /// 注入来源与会话可在临时目录中验证凭据边界，测试不会接触真实钥匙串或发出网络请求。
     init(
@@ -111,52 +73,12 @@ actor ClaudeCodeQuotaFetcher {
 
     private struct CachedQuota {
         let data: ProviderQuotaData
-        let timestamp: Date
+        // 只在内存中判断缓存年龄。令牌过期和服务端重置时间仍按真实日期比较。
+        let timestamp: ContinuousClock.Instant
 
-        func isValid(ttl: TimeInterval) -> Bool {
-            Date().timeIntervalSince(timestamp) < ttl
+        func isValid(ttl: Duration) -> Bool {
+            timestamp.duration(to: .now) < ttl
         }
-    }
-
-    /// Parse a quota usage object from JSON
-    private func parseQuotaUsage(from json: [String: Any]?) -> ClaudeCodeQuotaInfo.QuotaUsage? {
-        guard let json = json else { return nil }
-        
-        // Handle both Int and Double for utilization
-        let utilization: Double
-        if let doubleVal = json["utilization"] as? Double {
-            utilization = doubleVal
-        } else if let intVal = json["utilization"] as? Int {
-            utilization = Double(intVal)
-        } else {
-            return nil
-        }
-        
-        // resets_at can be null
-        let resetsAt = json["resets_at"] as? String ?? ""
-        
-        return ClaudeCodeQuotaInfo.QuotaUsage(utilization: utilization, resetsAt: resetsAt)
-    }
-    
-    /// Parse extra usage object from JSON
-    private func parseExtraUsage(from json: [String: Any]?) -> ClaudeCodeQuotaInfo.ExtraUsage? {
-        guard let json = json else { return nil }
-        
-        let isEnabled = json["is_enabled"] as? Bool ?? false
-        
-        // Only parse if enabled
-        guard isEnabled else { return nil }
-        
-        let monthlyLimit = json["monthly_limit"] as? Double
-        let usedCredits = json["used_credits"] as? Double
-        let utilization = json["utilization"] as? Double
-        
-        return ClaudeCodeQuotaInfo.ExtraUsage(
-            isEnabled: isEnabled,
-            monthlyLimit: monthlyLimit,
-            usedCredits: usedCredits,
-            utilization: utilization
-        )
     }
 
     /// Check if the access token is expired based on the auth file's "expired" field
@@ -229,7 +151,7 @@ actor ClaudeCodeQuotaFetcher {
 
     /// Fetch usage data from Anthropic OAuth API
     /// - Returns: ClaudeAPIResult indicating success, auth error, or other error
-    private func fetchUsageFromAPI(accessToken: String, email: String?) async -> ClaudeAPIResult {
+    private func fetchUsageFromAPI(accessToken: String) async -> ClaudeAPIResult {
         guard let url = URL(string: usageURL) else {
             return .otherError
         }
@@ -270,31 +192,16 @@ actor ClaudeCodeQuotaFetcher {
                    let errorType = errorObj["type"] as? String,
                    errorType == "authentication_error" {
                     // Token expired or invalid
-                    NSLog("[ClaudeQuota] Authentication error for \(email ?? "unknown")")
+                    NSLog("[ClaudeQuota] Authentication error")
                     return .authenticationError
                 }
-                NSLog("[ClaudeQuota] API error: \(json)")
+                // 服务端错误正文可能包含账号信息，只记录错误类别。
+                NSLog("[ClaudeQuota] API error")
                 return .otherError
             }
 
-            // API returns data directly (no wrapper)
-            let fiveHour = parseQuotaUsage(from: json["five_hour"] as? [String: Any])
-            let sevenDay = parseQuotaUsage(from: json["seven_day"] as? [String: Any])
-            let sevenDaySonnet = parseQuotaUsage(from: json["seven_day_sonnet"] as? [String: Any])
-            let sevenDayOpus = parseQuotaUsage(from: json["seven_day_opus"] as? [String: Any])
-            let extraUsage = parseExtraUsage(from: json["extra_usage"] as? [String: Any])
-
-            let mapped = try ClaudeQuotaMapper.map(data: data)
-            return .success(ClaudeCodeQuotaInfo(
-                accessToken: accessToken,
-                email: email,
-                fiveHour: fiveHour,
-                sevenDay: sevenDay,
-                sevenDaySonnet: sevenDaySonnet,
-                sevenDayOpus: sevenDayOpus,
-                extraUsage: extraUsage,
-                parsedModels: mapped.models
-            ))
+            // 错误类型和窗口使用同一份解码结果，直连与 CPA 共享所有窗口的映射规则。
+            return .success(try ClaudeQuotaMapper.map(root: json))
         } catch {
             NSLog("[ClaudeQuota] Network error: \(error.localizedDescription)")
             return .otherError
@@ -477,14 +384,14 @@ actor ClaudeCodeQuotaFetcher {
             credential = refreshed
             accessToken = refreshed.accessToken
         }
-        var response = await fetchUsageFromAPI(accessToken: accessToken, email: key)
+        var response = await fetchUsageFromAPI(accessToken: accessToken)
         if credential.allowsRefresh, case .authenticationError = response,
            let refreshed = await refreshCredential(credential, includeMonitorCredentials: includeMonitorCredentials) {
             accessToken = refreshed.accessToken
-            response = await fetchUsageFromAPI(accessToken: refreshed.accessToken, email: key)
+            response = await fetchUsageFromAPI(accessToken: refreshed.accessToken)
         }
         guard !Task.isCancelled else { return nil }
-        if case .success(let info) = response, var quota = quotaData(from: info) {
+        if case .success(var quota) = response {
             // Profile 画像增强：仅在 usage API 成功后发起，维护 401 认证时序并提取套餐与倍率
             let token = accessToken
             if let profile = await fetchProfileFromAPI(
@@ -505,7 +412,7 @@ actor ClaudeCodeQuotaFetcher {
             if quota.accountDisplayName == nil && credential.accountKey != "Claude Code" {
                 quota.accountDisplayName = credential.accountKey
             }
-            quotaCache[key] = CachedQuota(data: quota, timestamp: Date())
+            quotaCache[key] = CachedQuota(data: quota, timestamp: .now)
             return quota
         }
         // 外部凭据没有由 Quotio 重新登录的入口，认证失败保留缓存，等待原生客户端自行续期。
@@ -565,35 +472,6 @@ actor ClaudeCodeQuotaFetcher {
         }
     }
 
-    private func quotaData(from info: ClaudeCodeQuotaInfo) -> ProviderQuotaData? {
-        if let models = info.parsedModels {
-            return ProviderQuotaData(models: models, lastUpdated: Date())
-        }
-        var models: [ModelQuota] = []
-        if let value = info.fiveHour {
-            models.append(ModelQuota(name: "five-hour-session", percentage: value.remaining, resetTime: value.resetsAt))
-        }
-        if let value = info.sevenDay {
-            models.append(ModelQuota(name: "seven-day-weekly", percentage: value.remaining, resetTime: value.resetsAt))
-        }
-        if let value = info.sevenDaySonnet {
-            models.append(ModelQuota(name: "seven-day-sonnet", percentage: value.remaining, resetTime: value.resetsAt))
-        }
-        if let value = info.sevenDayOpus {
-            models.append(ModelQuota(name: "seven-day-opus", percentage: value.remaining, resetTime: value.resetsAt))
-        }
-        if let extra = info.extraUsage, let remaining = extra.remaining {
-            var model = ModelQuota(name: "extra-usage", percentage: remaining, resetTime: "")
-            if let used = extra.usedCredits, let limit = extra.monthlyLimit {
-                model.used = Int(used)
-                model.limit = Int(limit)
-            }
-            models.append(model)
-        }
-        guard !models.isEmpty else { return nil }
-        return ProviderQuotaData(models: models, lastUpdated: Date(), isForbidden: false, planType: nil)
-    }
-    
     /// Clear the quota cache
     func clearCache() {
         quotaCache.removeAll()

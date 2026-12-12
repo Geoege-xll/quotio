@@ -43,6 +43,35 @@ final class ClaudeMenuLifecycleConsistencyTests: XCTestCase {
         XCTAssertEqual(result?.success, true, result?.error ?? "未进入受管同步")
     }
 
+    func testCPAApplyCatalogRejectsPartialResponsesBeforeMissingRowsCanBeInferred() async throws {
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        let state = LifecycleHTTPState { request, index in
+            XCTAssertEqual(request.url?.path, "/v1/models")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer fixture-token")
+            XCTAssertNil(request.value(forHTTPHeaderField: "x-api-key"))
+            return index == 1 ? .reply(#"{"data":[{"id":"canary"}],"has_more":true}"#)
+                : .reply(#"{"data":[{"id":"canary"},{"id":"retained"}],"has_more":false}"#)
+        }
+        LifecycleHTTPProtocol.register(state, host: host)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [LifecycleHTTPProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer {
+            session.invalidateAndCancel()
+            LifecycleHTTPProtocol.remove(host: host)
+        }
+        let base = "https://" + host + "/v1"
+        do {
+            _ = try await AgentModelCatalogService.fetchCPAClaudeMenuSelection(baseURL: base, token: "fixture-token",
+                                                                               session: session)
+            XCTFail("非空的未完成分页也不能证明旧行缺失")
+        } catch { XCTAssertEqual((error as? URLError)?.code, .badServerResponse) }
+        let complete = try await AgentModelCatalogService.fetchCPAClaudeMenuSelection(baseURL: base, token: "fixture-token",
+                                                                                      session: session)
+        XCTAssertEqual(complete.catalog.map(\.id), ["canary", "retained"])
+        XCTAssertEqual(state.requestCount, 2)
+    }
+
     func testPublishedMenuOnlyChangesUneditedOwnedRowsWithCurrentSourcePermission() async throws {
         let (file, service, config) = try fixture()
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -88,6 +117,138 @@ final class ClaudeMenuLifecycleConsistencyTests: XCTestCase {
         XCTAssertEqual(disk["future"] as? Bool, true)
         let backups = await service.listBackups(agent: .claudeCode)
         XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: XCTUnwrap(backups.first).path)), before)
+
+        // 目录证实再启用时恢复此前由程序撤下的 ID。用户编辑的行继续由用户持有。
+        let reenabled = AvailableModel(id: "glm-removed", name: "Enabled again", provider: "fixture", isDefault: false)
+        let again = await service.synchronizePublishedClaudeMenu(source: source, models: catalog + [reenabled],
+                                                                authorization: .init())
+        XCTAssertEqual(again?.success, true)
+        let restored = try object(file)
+        let restoredMenu = try XCTUnwrap(restored["modelPicker"] as? [String: Any])
+        let restoredRows = try XCTUnwrap(restoredMenu["options"] as? [[String: Any]])
+        XCTAssertEqual(restoredRows.compactMap { $0["model"] as? String },
+                       ["manual-id", "edited-row", "gemini-new", "glm-removed"])
+        XCTAssertEqual(restoredRows[1] as NSDictionary, edited as NSDictionary)
+    }
+
+    func testPublishedMenuBackfillsOwnedBlankDescriptionsAndCanStillWithdrawRows() async throws {
+        let (file, service, config) = try fixture()
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let source = try XCTUnwrap(ClaudePublishedMenu.source(url: config.proxyURL, token: config.apiKey, apiKey: nil))
+        let env = ["ANTHROPIC_BASE_URL": config.proxyURL, "ANTHROPIC_AUTH_TOKEN": config.apiKey]
+        let role = ["model": "opus", "label": "原生角色"]
+        let manual = ["model": "manual", "label": "手工菜单", "description": ""]
+        let owned: [String: Any] = ["model": "old[1m]", "label": "原保留标题", "futureRow": ["keep": true]]
+        let blank = ["model": "blank", "label": "另一标题", "description": " \t"]
+        let custom = ["model": "custom", "label": "自定义", "description": "用户说明"]
+        let originalEdited = ["model": "edited", "label": "未编辑时的标题"]
+        let edited = ["model": "edited", "label": "已由用户改名"]
+        let input = ClaudePublishedMenu.recording(in: ["env": env, "modelPicker": [
+            "options": [role, manual, owned, blank, custom, edited], "replaceBuiltInOptions": true, "futureMenu": true
+        ]], source: source, rows: ["old[1m]": try ClaudePublishedMenu.fingerprint(owned),
+                                   "blank": try ClaudePublishedMenu.fingerprint(blank),
+                                   "custom": try ClaudePublishedMenu.fingerprint(custom),
+                                   "edited": try ClaudePublishedMenu.fingerprint(originalEdited)])
+        let before = try JSONSerialization.data(withJSONObject: input)
+        try before.write(to: file)
+        let catalog = ["old", "blank", "manual", "custom", "edited", "added", "opus"].map {
+            AvailableModel(id: $0, name: "Catalog label", provider: "openai", isDefault: false,
+                           displayPlatform: $0 == "blank" ? "deepseek" : "openai")
+        }
+        let result = await service.synchronizePublishedClaudeMenu(source: source, models: catalog, authorization: .init())
+        XCTAssertEqual(result?.success, true)
+        var filled = owned
+        filled["description"] = "OpenAI"
+        var filledBlank = blank
+        filledBlank["description"] = "DeepSeek"
+        let added = ["model": "added", "label": "Catalog Label", "description": "OpenAI"]
+        let disk = try object(file)
+        let menu = try XCTUnwrap(disk["modelPicker"] as? [String: Any])
+        XCTAssertEqual(menu["options"] as? NSArray, [role, manual, filled, filledBlank, custom, edited, added] as NSArray)
+        XCTAssertEqual(menu["futureMenu"] as? Bool, true)
+        XCTAssertEqual(disk["env"] as? [String: String], env)
+        let records = try XCTUnwrap(ClaudePublishedMenu.records(in: disk, source: source))
+        XCTAssertEqual(records["old[1m]"], try ClaudePublishedMenu.fingerprint(filled))
+        XCTAssertEqual(records["blank"], try ClaudePublishedMenu.fingerprint(filledBlank))
+        XCTAssertEqual(records["added"], try ClaudePublishedMenu.fingerprint(added))
+
+        let bytes = try Data(contentsOf: file)
+        let backups = await service.listBackups(agent: .claudeCode)
+        let repeated = await service.synchronizePublishedClaudeMenu(source: source, models: catalog, authorization: .init())
+        XCTAssertNil(repeated)
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
+        let repeatBackups = await service.listBackups(agent: .claudeCode)
+        XCTAssertEqual(repeatBackups.count, backups.count)
+
+        let withdrawal = await service.synchronizePublishedClaudeMenu(source: source,
+            models: catalog.filter { !["old", "blank", "added"].contains($0.id) }, authorization: .init())
+        XCTAssertEqual(withdrawal?.success, true)
+        let withdrawn = try object(file)
+        let withdrawnMenu = try XCTUnwrap(withdrawn["modelPicker"] as? [String: Any])
+        XCTAssertEqual(withdrawnMenu["options"] as? NSArray, [role, manual, custom, edited] as NSArray)
+    }
+
+    func testOnlyProvenGeneratedVendorDescriptionsFollowAuthoritativeCatalogChanges() async throws {
+        let (file, service, config) = try fixture()
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let source = try XCTUnwrap(ClaudePublishedMenu.source(url: config.proxyURL, token: config.apiKey, apiKey: nil))
+        let unknown = "agents.claudeMenu.sourceUnknown".localizedStatic()
+        // v1 的逐行凭证可以来自带手工说明的旧菜单，即使文本恰好等于自动文案也没有字段写入权。
+        let legacy: [String: Any] = ["model": "legacy", "label": "Legacy", "description": unknown,
+                                     "future": ["keep": true]]
+        let payload: [String: Any] = ["env": ["ANTHROPIC_BASE_URL": config.proxyURL, "ANTHROPIC_AUTH_TOKEN": config.apiKey],
+                                       "modelPicker": ["options": [legacy]]]
+        let initial = ClaudePublishedMenu.recording(in: payload, source: source,
+            rows: ["legacy": try ClaudePublishedMenu.fingerprint(legacy)])
+        try JSONSerialization.data(withJSONObject: initial).write(to: file)
+        func model(_ id: String, platforms: [String] = []) -> AvailableModel {
+            .init(id: id, name: id, provider: "openai", isDefault: false,
+                  displaySource: platforms.isEmpty ? nil : .init(platforms: platforms, account: "fixture@test.invalid",
+                                                                 isAccountPool: platforms.count > 1))
+        }
+        func entries(_ settings: [String: Any]) throws -> [String: [String: Any]] {
+            let rows = try XCTUnwrap((settings["modelPicker"] as? [String: Any])?["options"] as? [[String: Any]])
+            return try Dictionary(uniqueKeysWithValues: rows.map { (try XCTUnwrap($0["model"] as? String), $0) })
+        }
+        let first = await service.synchronizePublishedClaudeMenu(source: source,
+            models: [model("legacy"), model("first"), model("shared", platforms: ["Codex OAuth", "deepseek"]),
+                     model("edited", platforms: ["deepseek"])], authorization: .init())
+        XCTAssertEqual(first?.success, true)
+        var saved = try object(file)
+        var originalRows = try entries(saved)
+        XCTAssertEqual(originalRows["first"]?["description"] as? String, unknown)
+        XCTAssertEqual(originalRows["shared"]?["description"] as? String, "DeepSeek / OpenAI")
+        var edited = try XCTUnwrap(originalRows["edited"])
+        edited["description"] = "手工说明"
+        edited["future"] = ["extension": 42]
+        originalRows["edited"] = edited
+        saved["modelPicker"] = ["options": originalRows.keys.sorted().compactMap { originalRows[$0] }, "foreign": true]
+        let before = try JSONSerialization.data(withJSONObject: saved)
+        try before.write(to: file)
+
+        let latest = [model("first", platforms: ["deepseek"]), model("shared", platforms: ["Codex OAuth"]),
+                      model("legacy", platforms: ["deepseek"]), model("edited", platforms: ["Codex OAuth"])]
+        let refresh = await service.synchronizePublishedClaudeMenu(source: source, models: latest, authorization: .init())
+        XCTAssertEqual(refresh?.success, true)
+        let disk = try object(file)
+        let rows = try entries(disk)
+        XCTAssertEqual(rows["first"]?["description"] as? String, "DeepSeek")
+        XCTAssertEqual(rows["shared"]?["description"] as? String, "OpenAI")
+        XCTAssertEqual(rows["legacy"] as NSDictionary?, legacy as NSDictionary)
+        XCTAssertEqual(rows["edited"] as NSDictionary?, edited as NSDictionary)
+        XCTAssertEqual((disk["modelPicker"] as? [String: Any])?["foreign"] as? Bool, true)
+        let hashes = try XCTUnwrap(ClaudePublishedMenu.records(in: disk, source: source))
+        for id in ["first", "shared", "legacy"] {
+            XCTAssertEqual(hashes[id], try ClaudePublishedMenu.fingerprint(XCTUnwrap(rows[id])))
+        }
+        XCTAssertEqual(hashes["edited"], "manual")
+        let bytes = try Data(contentsOf: file)
+        let repeatRefresh = await service.synchronizePublishedClaudeMenu(source: source, models: latest, authorization: .init())
+        XCTAssertNil(repeatRefresh)
+        let noVendorEvidence = await service.synchronizePublishedClaudeMenu(source: source,
+            models: latest.map { model($0.id) }, authorization: .init())
+        XCTAssertNil(noVendorEvidence)
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
     }
 
     func testGeneratedNamePoolAndAutomaticContextFollowCatalogAfterDiskRoundTrip() async throws {
@@ -273,7 +434,8 @@ final class ClaudeMenuLifecycleConsistencyTests: XCTestCase {
             startsBackgroundServices: false, modeManager: OperatingModeManager(defaults: defaults),
             menuBarSettings: MenuBarSettingsManager(defaults: defaults), refreshSettings: RefreshSettingsManager(defaults: defaults),
             warmupSettings: WarmupSettingsManager(defaults: defaults),
-            notificationManager: NotificationManager(testDefaults: defaults, notificationSink: { _ in }))
+            notificationManager: NotificationManager(testDefaults: defaults, notificationSink: { _ in }),
+            proxyManager: CLIProxyManager(testingDirectory: home.appendingPathComponent("proxy")))
         let client = ManagementAPIClient(baseURL: "https://unused.invalid/v8/management", authKey: "fixture-only")
         root.setAuthImportClientForTesting(client)
         addTeardownBlock { @MainActor in await client.invalidate(); defaults.removePersistentDomain(forName: suite) }

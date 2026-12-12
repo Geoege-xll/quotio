@@ -1,3 +1,4 @@
+// Copyright 2026 AIUsage contributors. Licensed under Apache-2.0.
 import Foundation
 
 /// 页面只对账本的日汇总做纯计算；不读取队列、不修改账本，保证筛选不会消费或丢失记录。
@@ -40,6 +41,29 @@ nonisolated struct UsageStatisticsModel: Identifiable {
     let model: String
     let totals: UsageTotals
     var id: String { "\(provider.utf8.count):\(provider)\(model)" }
+}
+
+/// 保留原有的模型分布计算契约，独立于已下线的本地用量视图。
+/// 仅合并排名第五之后的正值模型，保持同名模型的来源区分和总量守恒。
+nonisolated struct UsageDistributionData: Identifiable, Equatable {
+    let id: String
+    let model: String
+    let provider: String
+    let tokens: Int
+    let isOther: Bool
+
+    static func slices(models: [UsageStatisticsModel]) -> [Self] {
+        let positive = models.filter { $0.totals.totalTokens > 0 }
+        var result = positive.prefix(5).map {
+            Self(id: $0.id, model: $0.model, provider: $0.provider, tokens: $0.totals.totalTokens, isOther: false)
+        }
+        let remaining = positive.dropFirst(5)
+        if !remaining.isEmpty {
+            result.append(Self(id: "usage-other", model: "", provider: "",
+                               tokens: remaining.reduce(0) { $0 + $1.totals.totalTokens }, isOther: true))
+        }
+        return result
+    }
 }
 
 nonisolated struct UsageStatisticsPresentation {

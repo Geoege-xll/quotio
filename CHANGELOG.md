@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.6] - 2026-12-12
+
+### build 117
+
+- 按账号展示 CPA 已注册的模型，联动更新 Claude Code 和 Codex 的候选项。
+- 刷新完整目录后同步已由 QuotioPlus 管理的 Claude Code 菜单，保留手工选项、说明与角色映射。
+- 改善工具调用清除、账号切换、额度统计和多语言显示。详见 [1.1.6 发行说明](docs/releases/1.1.6.md)。
+
 ## [1.1.5] - 2026-12-04
 
 ### build 116

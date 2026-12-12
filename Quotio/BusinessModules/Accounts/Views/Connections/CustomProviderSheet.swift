@@ -41,7 +41,7 @@ struct CustomProviderSheet: View {
     @State private var apiKeys: [CustomAPIKeyEntry] = [CustomAPIKeyEntry(apiKey: "")]
     @State private var weightDrafts: [UUID: String] = [:]
     @State private var observedWeights: [UUID: Int] = [:]
-    @State private var models: [ModelMapping] = []
+    @State private var modelSelection = ProviderModelSelection()
     @State private var headers: [CustomHeader] = []
     @State private var isEnabled: Bool = true
     
@@ -50,17 +50,15 @@ struct CustomProviderSheet: View {
     @State private var isTestingConnection = false
     @State private var testError: String?
     // 取消后可能仍收到此前请求的结果，关闭标记让旧表单失去保存资格。
-    @State private var didCloseOfficialOpenAIAddition = false
+    @State private var didClose = false
     // 目录读取和保存验证同用一个任务，由现有表单在关闭时取消并释放。
     @State private var officialOpenAICatalogTask: Task<Void, Never>?
     
     // Model fetching state
-    @State private var availableModels: [AvailableModel] = []
-    @State private var selectedModelIds: Set<String> = []
-    @State private var modelSearchText: String = ""
-    @State private var isLoadingModels: Bool = false
+    @State private var isLoadingOfficialModels = false
+    @State private var customProviderTask: Task<Void, Never>?
+    private var isLoadingModels: Bool { isLoadingOfficialModels || modelSelection.request != nil }
     @State private var modelFetchError: String?
-    @State private var limitToSelectedModels: Bool = true
 
     private static let selectableProviderTypes = CustomProviderType.allCases.filter {
         $0 != .clinePass
@@ -133,7 +131,7 @@ struct CustomProviderSheet: View {
                 }
                 .padding(20)
             }
-            .disabled(isAddingOfficialOpenAI && isTestingConnection)
+            .disabled(isTestingConnection)
 
             footerView
         }
@@ -142,9 +140,11 @@ struct CustomProviderSheet: View {
         .onAppear {
             loadProviderData()
         }
-        .onDisappear {
-            cancelOfficialOpenAIAddition()
-        }
+        .onDisappear { cancelRequests() }
+        .onChange(of: baseURL) { invalidateCatalog() }
+        .onChange(of: providerType) { invalidateCatalog() }
+        .onChange(of: apiKeys.first?.apiKey) { invalidateCatalog() }
+        .onChange(of: headers) { invalidateCatalog() }
         .alert("customProviders.validationError".localized(), isPresented: $showValidationAlert) {
             Button("action.ok".localized(), role: .cancel) {
                 testError = nil
@@ -371,12 +371,6 @@ struct CustomProviderSheet: View {
                 get: { apiKeys[safe: index]?.apiKey ?? "" },
                 set: { key in
                     guard index < apiKeys.count else { return }
-                    if isAddingOfficialOpenAI, apiKeys[index].apiKey != key {
-                        // 模型权限随密钥变化。清除旧目录与选择，迟到的查询只在密钥仍匹配时回填。
-                        availableModels = []
-                        selectedModelIds = []
-                        modelFetchError = nil
-                    }
                     apiKeys[index].apiKey = key
                 }
             ), systemImage: "key")
@@ -442,33 +436,8 @@ struct CustomProviderSheet: View {
                 }
             }
             
-            // Limit models toggle
-            if !isAddingOfficialOpenAI && !availableModels.isEmpty {
-                Toggle(isOn: $limitToSelectedModels) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("customProviders.limitModels".localized())
-                            .font(.subheadline)
-                        Text("customProviders.limitModelsDesc".localized())
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .toggleStyle(.switch)
-                .disabled(providerType == .clinePass)
-                
-                if limitToSelectedModels && selectedModelIds.isEmpty {
-                    HStack {
-                        Image(systemName: "info.circle")
-                            .foregroundStyle(.blue)
-                        Text("customProviders.selectModelsHint".localized())
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
-            
             // Show fetch error if any
-            if let error = modelFetchError {
+            if let error = modelFetchError ?? modelSelection.feedbackKey?.localized() {
                 HStack {
                     Image(systemName: "exclamationmark.triangle")
                         .foregroundStyle(.orange)
@@ -478,86 +447,14 @@ struct CustomProviderSheet: View {
                 }
             }
             
-            // Model selection interface
-            if !availableModels.isEmpty {
-                modelSelectionList
-            } else if !isLoadingModels && !isAddingOfficialOpenAI {
-                // Manual entry fallback
+            if !modelSelection.catalog.isEmpty {
+                ProviderModelSelectionList(selection: $modelSelection)
+            }
+            if providerType != .clinePass && !isAddingOfficialOpenAI {
                 manualModelEntry
             }
         }
         .quotioInsetCard()
-    }
-
-    private var modelSelectionList: some View {
-        let models = Self.matchingModels(from: availableModels, search: modelSearchText)
-        return VStack(alignment: .leading, spacing: 8) {
-            // Search box
-            QuotioCapsuleTextField("customProviders.searchModels".localized(), text: $modelSearchText, systemImage: "magnifyingglass")
-            
-            // All models (searchable)
-            if !models.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    if modelSearchText.isEmpty && !isAddingOfficialOpenAI {
-                        Text("customProviders.allModels".localized())
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 2) {
-                            ForEach(models) { model in
-                                modelSelectionRow(model: model)
-                            }
-                        }
-                    }
-                    .frame(maxHeight: 200)
-                }
-            }
-            
-            // Selected models count and actions
-            if !selectedModelIds.isEmpty {
-                HStack {
-                    Text(String(format: "customProviders.selectedModels".localized(), selectedModelIds.count))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("customProviders.clearSelection".localized()) {
-                        selectedModelIds.removeAll()
-                    }
-                    .buttonStyle(.quotioMicroCapsule)
-                }
-            }
-
-            // Select All / Deselect All buttons
-            if !availableModels.isEmpty {
-                HStack(spacing: 8) {
-                    Button("customProviders.selectAll".localized()) {
-                        selectedModelIds = Set(availableModels.map { $0.id })
-                    }
-                    .buttonStyle(.quotioMicroCapsule)
-
-                    Button("customProviders.deselectAll".localized()) {
-                        selectedModelIds.removeAll()
-                    }
-                    .buttonStyle(.quotioMicroCapsule)
-                }
-            }
-        }
-    }
-
-    private func modelSelectionRow(model: AvailableModel) -> some View {
-        ModelSelectionRowView(
-            model: model,
-            isSelected: selectedModelIds.contains(model.id),
-            onToggle: {
-                if selectedModelIds.contains(model.id) {
-                    selectedModelIds.remove(model.id)
-                } else {
-                    selectedModelIds.insert(model.id)
-                }
-            }
-        )
     }
 
     private var manualModelEntry: some View {
@@ -567,20 +464,21 @@ struct CustomProviderSheet: View {
                 .foregroundStyle(.tertiary)
 
             Button {
-                models.append(ModelMapping(name: "", alias: ""))
+                modelSelection.mappings.append(ModelMapping(name: "", alias: ""))
             } label: {
                 Label("customProviders.addMapping".localized(), systemImage: "plus")
             }
             .buttonStyle(.quotioMicroCapsule)
 
-            if models.isEmpty {
+            let enabledIDs = Set(modelSelection.enabledMappings.map(\.id))
+            if enabledIDs.isEmpty {
                 Text("customProviders.noMappings".localized())
                     .font(.caption)
                     .foregroundStyle(.tertiary)
                     .padding(.vertical, 8)
             } else {
-                ForEach(Array(models.enumerated()), id: \.offset) { index, _ in
-                    modelMappingRow(index: index)
+                ForEach(Array(modelSelection.mappings.enumerated()), id: \.element.id) { index, model in
+                    if enabledIDs.contains(model.id) { modelMappingRow(index: index) }
                 }
             }
         }
@@ -590,8 +488,8 @@ struct CustomProviderSheet: View {
         VStack(spacing: 8) {
             HStack(spacing: 12) {
                 QuotioCapsuleTextField("customProviders.upstreamModel".localized(), text: Binding(
-                    get: { models[safe: index]?.name ?? "" },
-                    set: { if index < models.count { models[index].name = $0 } }
+                    get: { modelSelection.mappings[safe: index]?.name ?? "" },
+                    set: { if index < modelSelection.mappings.count { modelSelection.mappings[index].name = $0 } }
                 ))
 
                 Image(systemName: "arrow.right")
@@ -599,12 +497,12 @@ struct CustomProviderSheet: View {
                     .foregroundStyle(.tertiary)
 
                 QuotioCapsuleTextField("customProviders.localAlias".localized(), text: Binding(
-                    get: { models[safe: index]?.alias ?? "" },
-                    set: { if index < models.count { models[index].alias = $0 } }
+                    get: { modelSelection.mappings[safe: index]?.alias ?? "" },
+                    set: { if index < modelSelection.mappings.count { modelSelection.mappings[index].alias = $0 } }
                 ))
 
                 QuotioCircularIconButton(systemImage: "trash", tint: .red, backgroundTint: .red) {
-                    models.remove(at: index)
+                    modelSelection.mappings.remove(at: index)
                 }
             }
 
@@ -614,8 +512,8 @@ struct CustomProviderSheet: View {
                     .foregroundStyle(.secondary)
 
                 QuotioCapsuleTextField("customProviders.thinkingBudgetHint".localized(), text: Binding(
-                    get: { models[safe: index]?.thinkingBudget ?? "" },
-                    set: { if index < models.count { models[index].thinkingBudget = $0.isEmpty ? nil : $0 } }
+                    get: { modelSelection.mappings[safe: index]?.thinkingBudget ?? "" },
+                    set: { if index < modelSelection.mappings.count { modelSelection.mappings[index].thinkingBudget = $0.isEmpty ? nil : $0 } }
                 ), showsClearButton: false)
                 .frame(maxWidth: 200)
 
@@ -727,7 +625,6 @@ struct CustomProviderSheet: View {
             }
             .buttonStyle(.quotioSecondaryCapsule)
             .keyboardShortcut(.escape)
-            .disabled(isTestingConnection && !isAddingOfficialOpenAI)
             
             Spacer()
             
@@ -746,7 +643,7 @@ struct CustomProviderSheet: View {
             }
             .keyboardShortcut(.return, modifiers: .command)
             .buttonStyle(.quotioPrimaryCapsule)
-            .disabled(isTestingConnection || (isAddingOfficialOpenAI && isLoadingModels))
+            .disabled(isTestingConnection || isLoadingModels)
         }
         .padding(20)
     }
@@ -754,18 +651,31 @@ struct CustomProviderSheet: View {
     // MARK: - Actions
 
     private func closeSheet() {
-        cancelOfficialOpenAIAddition()
+        cancelRequests()
         dismiss()
     }
 
-    private func cancelOfficialOpenAIAddition() {
-        guard isAddingOfficialOpenAI else { return }
-        // 在弹窗动画或外层卸载前同步失效，防止取消时到达的响应回填表单或触发保存。
-        didCloseOfficialOpenAIAddition = true
+    private func cancelRequests() {
+        didClose = true
         officialOpenAICatalogTask?.cancel()
         officialOpenAICatalogTask = nil
+        customProviderTask?.cancel()
+        customProviderTask = nil
+        modelSelection.invalidateCatalog()
     }
-    
+
+    private func invalidateCatalog() {
+        // 改动输入立即废弃候选，已配置映射继续作为草稿保留。ClinePass 仍使用自身固定目录。
+        guard providerType != .clinePass else {
+            modelSelection.replaceCatalog(Self.clinePassModels)
+            return
+        }
+        modelSelection.invalidateCatalog()
+        modelFetchError = nil
+        officialOpenAICatalogTask?.cancel()
+        customProviderTask?.cancel()
+    }
+
     private func loadProviderData() {
         guard let provider = provider else {
             if isAddingOfficialOpenAI { return }
@@ -774,8 +684,7 @@ struct CustomProviderSheet: View {
                 name = nextAvailableClinePassName()
                 baseURL = initialProviderType.defaultBaseURL ?? ""
                 apiKeys = [CustomAPIKeyEntry(apiKey: "")]
-                availableModels = Self.clinePassModels
-                limitToSelectedModels = true
+                modelSelection.replaceCatalog(Self.clinePassModels)
                 isEnabled = true
             }
             return
@@ -796,17 +705,14 @@ struct CustomProviderSheet: View {
         // 旧本地 JSON 不含权重时，回填唯一匹配的 CPA 配置值；本轮未编辑的权重不会变成 1。
         observedWeights = CustomProviderService.shared.routingWeights(for: provider,
             configPath: CLIProxyManager.shared.configPath)
-        models = provider.type == .clinePass ? [] : provider.models
+        modelSelection.mappings = provider.models
         headers = provider.headers
-        limitToSelectedModels = provider.type == .clinePass ? true : provider.limitToSelectedModels
         isEnabled = provider.type == .clinePass ? true : provider.isEnabled
 
         if provider.type == .clinePass {
-            availableModels = Self.clinePassModels
+            modelSelection.replaceCatalog(Self.clinePassModels)
         }
         
-        // Set selected models from existing provider
-        selectedModelIds = Set(provider.models.map { $0.name })
     }
 
     private func normalizedBaseURL(_ rawValue: String, for type: CustomProviderType) -> String {
@@ -829,14 +735,6 @@ struct CustomProviderSheet: View {
         }
 
         return components.string ?? trimmed
-    }
-
-    private func makeModelsURL(baseURL rawBaseURL: String, providerType: CustomProviderType) -> URL? {
-        let normalizedBaseURL = normalizedBaseURL(rawBaseURL, for: providerType)
-        guard let url = URL(string: normalizedBaseURL) else { return nil }
-
-        let endpoint = baseURLIncludesVersion(url.path) ? "models" : "v1/models"
-        return url.appendingPathComponent(endpoint)
     }
 
     private func baseURLIncludesVersion(_ path: String) -> Bool {
@@ -862,102 +760,50 @@ struct CustomProviderSheet: View {
         }
 
         if providerType == .clinePass {
-            availableModels = Self.clinePassModels
+            modelSelection.replaceCatalog(Self.clinePassModels)
             modelFetchError = nil
             return
         }
 
-        guard let firstKey = apiKeys.first, !firstKey.apiKey.trimmingCharacters(in: .whitespaces).isEmpty else {
-            modelFetchError = "Enter an API key first"
+        guard let key = apiKeys.first?.apiKey, !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let type = providerType
+        let base = effectiveCatalogBaseURL
+        let requestHeaders = catalogHeaders
+        if let error = CustomHeader.validationErrors(in: requestHeaders).first {
+            modelFetchError = error
             return
         }
-        
-        let effectiveBaseURL = baseURL.isEmpty
-            ? (providerType.defaultBaseURL ?? "")
-            : normalizedBaseURL(baseURL, for: providerType)
-
-        guard let modelsURL = makeModelsURL(baseURL: effectiveBaseURL, providerType: providerType) else {
-            modelFetchError = "Invalid base URL"
-            return
-        }
-
-        // Normalize the form's headers once, and validate before any of them touch the
-        // request — the same canonical set is what gets persisted and emitted to YAML.
-        let customHeaders = providerType.supportsCustomHeaders
-            ? CustomHeader.canonicalized(headers)
-            : []
-        if let headerError = CustomHeader.validationErrors(in: customHeaders).first {
-            modelFetchError = headerError
-            return
-        }
-
-        var request = URLRequest(url: modelsURL)
-        request.httpMethod = "GET"
-        request.timeoutInterval = 15
-        
-        // Set authorization header based on provider type
-        switch providerType {
-        case .openaiCompatibility, .codexCompatibility, .clinePass,
-             .deepseekCompatibility, .moonshotCompatibility, .minimaxCompatibility:
-            request.setValue("Bearer \(firstKey.apiKey)", forHTTPHeaderField: "Authorization")
-        case .claudeCompatibility:
-            request.setValue("Bearer \(firstKey.apiKey)", forHTTPHeaderField: "Authorization")
-            request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
-        case .geminiCompatibility:
-            var components = URLComponents(url: modelsURL, resolvingAgainstBaseURL: false)
-            components?.queryItems = [URLQueryItem(name: "key", value: firstKey.apiKey)]
-            if let newURL = components?.url {
-                request.url = newURL
-            }
-        case .glmCompatibility:
-            request.setValue("Bearer \(firstKey.apiKey)", forHTTPHeaderField: "Authorization")
-        }
-        
-        // Add custom headers (canonical form, already validated above)
-        request.applyCustomHeaders(customHeaders)
-
-        isLoadingModels = true
         modelFetchError = nil
-        
-        Task {
+        modelSelection.begin(baseURL: base, apiKey: key)
+        guard let request = modelSelection.request else { return }
+        customProviderTask = Task {
+            let catalog: [AvailableModel]?
+            var feedback = "agents.models.failed"
             do {
-                let (data, response) = try await URLSession.shared.data(for: request)
-                
-                guard let httpResponse = response as? HTTPURLResponse else {
-                    await MainActor.run {
-                        isLoadingModels = false
-                        modelFetchError = "Invalid response"
-                    }
-                    return
-                }
-                
-                guard httpResponse.statusCode == 200 else {
-                    await MainActor.run {
-                        isLoadingModels = false
-                        modelFetchError = "Failed to fetch models: HTTP \(httpResponse.statusCode)"
-                    }
-                    return
-                }
-                
-                let modelsResponse = try JSONDecoder().decode(ModelsListResponse.self, from: data)
-                let fetchedModels = modelsResponse.allModels.map { $0.toAvailableModel() }
-                
-                await MainActor.run {
-                    isLoadingModels = false
-                    availableModels = fetchedModels.sorted { $0.name < $1.name }
-                }
+                catalog = try await CustomProviderService.fetchCompatibleProviderModels(
+                    providerType: type, baseURL: request.baseURL, apiKey: request.apiKey, headers: requestHeaders)
             } catch {
-                await MainActor.run {
-                    isLoadingModels = false
-                    modelFetchError = "Failed to fetch models: \(error.localizedDescription)"
-                }
+                catalog = nil
+                if (error as? URLError)?.code == .timedOut { feedback = "agents.models.requestTimedOut" }
             }
+            // 同时核对实际字段，即使 SwiftUI 的 onChange 尚未运行也不会采用上一来源。
+            guard type == providerType, requestHeaders == catalogHeaders else { return }
+            modelSelection.complete(request, baseURL: effectiveCatalogBaseURL, apiKey: apiKeys.first?.apiKey ?? "",
+                                    models: catalog, failureKey: feedback)
         }
     }
-    
+
+    private var effectiveCatalogBaseURL: String {
+        baseURL.isEmpty ? providerType.defaultBaseURL ?? "" : normalizedBaseURL(baseURL, for: providerType)
+    }
+
+    private var catalogHeaders: [CustomHeader] {
+        providerType.supportsCustomHeaders ? CustomHeader.canonicalized(headers) : []
+    }
+
     private func saveProvider() {
         // 保存和刷新共用原表单任务的忙碌状态，连续快捷键不能提交两次或竞争更新目录。
-        if isAddingOfficialOpenAI && (didCloseOfficialOpenAIAddition || isTestingConnection || isLoadingModels) { return }
+        guard !didClose, !isTestingConnection, !isLoadingModels else { return }
         // Clear previous errors
         testError = nil
         let weightedKeys: [CustomAPIKeyEntry]
@@ -966,22 +812,6 @@ struct CustomProviderSheet: View {
             testError = error.localizedDescription
             showValidationAlert = true
             return
-        }
-        
-        // Convert selected model IDs to ModelMapping
-        let selectedModelMappings = selectedModelIds.compactMap { modelId -> ModelMapping? in
-            guard let model = availableModels.first(where: { $0.id == modelId }) else { return nil }
-            return ModelMapping(name: model.id, alias: model.id)
-        }
-        
-        // Merge with manually added models (deduplicate by name)
-        var seenNames = Set<String>()
-        var allModels: [ModelMapping] = []
-        for model in models.filter({ !$0.name.trimmingCharacters(in: .whitespaces).isEmpty }) + selectedModelMappings {
-            if !seenNames.contains(model.name) {
-                seenNames.insert(model.name)
-                allModels.append(model)
-            }
         }
         
         // Build provider
@@ -998,7 +828,7 @@ struct CustomProviderSheet: View {
             keysToSave = weightedKeys.filter { !$0.apiKey.trimmingCharacters(in: .whitespaces).isEmpty }
         }
 
-        let newProvider = CustomProvider(
+        var newProvider = CustomProvider(
             id: provider?.id ?? UUID(),
             name: name.trimmingCharacters(in: .whitespaces),
             type: isAddingOfficialOpenAI ? .openaiCompatibility : providerType,
@@ -1007,19 +837,23 @@ struct CustomProviderSheet: View {
                 : normalizedBaseURL(baseURL, for: providerType),
             prefix: prefix.trimmingCharacters(in: .whitespaces).isEmpty ? nil : prefix.trimmingCharacters(in: .whitespaces),
             apiKeys: keysToSave,
-            models: !isAddingOfficialOpenAI && limitToSelectedModels ? allModels : [],
             // 自定义头在一般表单可以覆盖 Authorization、Host，官方添加时不让它们进入请求或持久化数据。
             headers: providerType.supportsCustomHeaders && !isAddingOfficialOpenAI
                 ? CustomHeader.canonicalized(headers)
                 : [],
-            limitToSelectedModels: isAddingOfficialOpenAI || limitToSelectedModels,
             isEnabled: isEnabled,
             createdAt: provider?.createdAt ?? Date(),
             updatedAt: Date(),
             apiProtocol: apiProtocol
         )
         
-        // Validate basic fields
+        let updated = modelSelection.applying(to: newProvider, existing: provider)
+        guard isAddingOfficialOpenAI || updated != nil else {
+            testError = "customProviders.models.required".localized()
+            showValidationAlert = true
+            return
+        }
+        if let updated { newProvider = updated }
         validationErrors = CustomProviderService.shared.validateProvider(newProvider)
         
         if !validationErrors.isEmpty {
@@ -1032,25 +866,18 @@ struct CustomProviderSheet: View {
             return
         }
         
-        // Test connection before saving
         isTestingConnection = true
-        
-        Task {
+        customProviderTask = Task {
+            defer { isTestingConnection = false }
             do {
                 let success = try await testConnection(provider: newProvider)
-                await MainActor.run {
-                    isTestingConnection = false
-                    if success {
-                        onSave(newProvider)
-                        dismiss()
-                    }
-                }
+                guard success, !Task.isCancelled, !didClose else { return }
+                onSave(newProvider)
+                closeSheet()
             } catch {
-                await MainActor.run {
-                    isTestingConnection = false
-                    testError = error.localizedDescription
-                    showValidationAlert = true
-                }
+                guard !Task.isCancelled, !didClose else { return }
+                testError = (error as? CustomProviderTestError)?.localizedDescription ?? "remote.test.failed".localized()
+                showValidationAlert = true
             }
         }
     }
@@ -1064,43 +891,46 @@ struct CustomProviderSheet: View {
     ) -> CustomProvider? {
         let availableIDs = Set(catalog.map(\.id))
         guard !selectedIDs.isEmpty, selectedIDs.isSubset(of: availableIDs) else { return nil }
-        var verified = draft
-        verified.models = selectedIDs.sorted().map { ModelMapping(name: $0, alias: $0) }
-        return verified
+        var selection = ProviderModelSelection()
+        selection.mappings = draft.models
+        for id in selection.selectedIDs.subtracting(selectedIDs) { selection.setEnabled(false, id: id) }
+        for id in selectedIDs.sorted() { selection.setEnabled(true, id: id) }
+        return selection.applying(to: draft, existing: nil)
     }
 
     private func loadOfficialOpenAICatalog(saving draft: CustomProvider? = nil) {
-        guard !didCloseOfficialOpenAIAddition, !isLoadingModels, !isTestingConnection,
+        guard !didClose, !isLoadingModels, !isTestingConnection,
               let key = apiKeys.first?.apiKey else { return }
-        let requestedSelection = selectedModelIds
+        let requestedSelection = modelSelection.selectedIDs
         let saving = draft != nil
         isTestingConnection = saving
-        isLoadingModels = !saving
+        isLoadingOfficialModels = !saving
         modelFetchError = nil
 
         // 手动查询和点击添加使用同一条鉴权路径。首次直接点添加也会显示真实目录，
         // 但这轮只回填候选，用户选择至少一个模型后才能提交原保存回调。
         officialOpenAICatalogTask = Task {
             defer {
-                if !didCloseOfficialOpenAIAddition {
+                if !didClose {
                     officialOpenAICatalogTask = nil
                     isTestingConnection = false
-                    isLoadingModels = false
+                    isLoadingOfficialModels = false
                 }
             }
             guard !Task.isCancelled else { return }
             do {
                 let fetched = try await CustomProviderService.fetchOfficialOpenAIModels(apiKey: key)
-                guard !Task.isCancelled, !didCloseOfficialOpenAIAddition, apiKeys.first?.apiKey == key else { return }
+                guard !Task.isCancelled, !didClose, apiKeys.first?.apiKey == key else { return }
                 let catalog = fetched.filter { !$0.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-                availableModels = catalog.sorted { $0.name < $1.name }
-                selectedModelIds.formIntersection(catalog.map(\.id))
+                modelSelection.replaceCatalog(catalog)
                 let emptyMessage = "customProviders.openAIOfficial.emptyModels".localized()
                 if let draft {
                     guard let provider = Self.verifiedOfficialOpenAIProvider(
                         draft, selectedIDs: requestedSelection, catalog: catalog
                     ) else {
-                        modelSearchText = ""
+                        for id in requestedSelection.subtracting(catalog.map(\.id)) {
+                            modelSelection.setEnabled(false, id: id)
+                        }
                         testError = catalog.isEmpty ? emptyMessage : "customProviders.openAIOfficial.selectModel".localized()
                         showValidationAlert = true
                         return
@@ -1111,7 +941,7 @@ struct CustomProviderSheet: View {
                     modelFetchError = emptyMessage
                 }
             } catch {
-                guard !Task.isCancelled, !didCloseOfficialOpenAIAddition, apiKeys.first?.apiKey == key else { return }
+                guard !Task.isCancelled, !didClose, apiKeys.first?.apiKey == key else { return }
                 let message = Self.officialOpenAIErrorMessage(error)
                 if saving {
                     testError = message
@@ -1125,6 +955,7 @@ struct CustomProviderSheet: View {
 
     /// 目录读取与保存校验共用提示，保持 HTTP 错误的类型和原自定义表单文案各自独立。
     static func officialOpenAIErrorMessage(_ error: Error) -> String {
+        if (error as? URLError)?.code == .timedOut { return "agents.models.requestTimedOut".localized() }
         if let connectionError = error as? CustomProviderTestError, case .unauthorized = connectionError {
             return "customProviders.openAIOfficial.unauthorized".localized()
         }
@@ -1144,60 +975,11 @@ struct CustomProviderSheet: View {
             return true
         }
         
-        let effectiveBaseURL = provider.baseURL.isEmpty 
-            ? (provider.type.defaultBaseURL ?? "")
-            : provider.baseURL
-        
-        guard let modelsURL = makeModelsURL(baseURL: effectiveBaseURL, providerType: provider.type) else {
-            throw CustomProviderTestError.invalidURL
-        }
-
-        var request = URLRequest(url: modelsURL)
-        request.httpMethod = "GET"
-        request.timeoutInterval = 15
-        
-        // Set authorization header based on provider type
-        switch provider.type {
-        case .openaiCompatibility, .codexCompatibility, .clinePass,
-             .deepseekCompatibility, .moonshotCompatibility, .minimaxCompatibility:
-            request.setValue("Bearer \(firstKey.apiKey)", forHTTPHeaderField: "Authorization")
-        case .claudeCompatibility:
-            request.setValue("Bearer \(firstKey.apiKey)", forHTTPHeaderField: "Authorization")
-            request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
-        case .geminiCompatibility:
-            // Gemini uses query parameter for API key
-            var components = URLComponents(url: modelsURL, resolvingAgainstBaseURL: false)
-            components?.queryItems = [URLQueryItem(name: "key", value: firstKey.apiKey)]
-            if let newURL = components?.url {
-                request.url = newURL
-            }
-        case .glmCompatibility:
-            request.setValue("Bearer \(firstKey.apiKey)", forHTTPHeaderField: "Authorization")
-        }
-        
-        // Add custom headers if any — the same canonical set that is written to the
-        // generated CLIProxyAPI config, so the connection test exercises the real headers.
-        request.applyCustomHeaders(provider.effectiveHeaders)
-        
-        let (data, response) = try await URLSession.shared.data(for: request)
-        
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw CustomProviderTestError.invalidResponse
-        }
-        
-        switch httpResponse.statusCode {
-        case 200..<300:
-            return true
-        case 401, 403:
-            throw CustomProviderTestError.unauthorized
-        case 404:
-            throw CustomProviderTestError.endpointNotFound
-        default:
-            if let errorMessage = String(data: data, encoding: .utf8) {
-                throw CustomProviderTestError.serverError(httpResponse.statusCode, errorMessage)
-            }
-            throw CustomProviderTestError.serverError(httpResponse.statusCode, "Unknown error")
-        }
+        try await CustomProviderService.probeCompatibleProvider(
+            providerType: provider.type,
+            baseURL: provider.baseURL.isEmpty ? provider.type.defaultBaseURL ?? "" : provider.baseURL,
+            apiKey: firstKey.apiKey, headers: provider.effectiveHeaders)
+        return true
     }
 
     private func nextAvailableClinePassName() -> String {
@@ -1216,86 +998,11 @@ struct CustomProviderSheet: View {
     }
 }
 
-// MARK: - Models Response Parsing
-
-private struct ModelsListResponse: Codable {
-    let data: [ModelData]?
-    let models: [ModelData]?
-    
-    var allModels: [ModelData] {
-        data ?? models ?? []
-    }
-}
-
-private struct ModelData: Codable {
-    let id: String
-    let name: String?
-    let ownedBy: String?
-    
-    enum CodingKeys: String, CodingKey {
-        case id, name
-        case ownedBy = "owned_by"
-    }
-    
-    func toAvailableModel() -> AvailableModel {
-        AvailableModel(id: id, name: name ?? id, provider: ownedBy ?? "unknown", isDefault: false)
-    }
-}
-
 // MARK: - Array Safe Subscript Extension
 
 private extension Array {
     subscript(safe index: Index) -> Element? {
         indices.contains(index) ? self[index] : nil
-    }
-}
-
-// MARK: - Model Selection Row View
-
-private struct ModelSelectionRowView: View {
-    @Environment(\.colorScheme) private var colorScheme
-    let model: AvailableModel
-    let isSelected: Bool
-    let onToggle: () -> Void
-
-    @State private var isHovered = false
-
-    var body: some View {
-        Button(action: onToggle) {
-            HStack(spacing: 10) {
-                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(isSelected ? Color.accentColor : .secondary.opacity(0.6))
-
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(model.name)
-                        .font(.subheadline)
-                        .foregroundStyle(.primary)
-                    if model.id != model.name {
-                        Text(model.id)
-                            .font(.caption)
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-
-                Spacer()
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(
-                RoundedRectangle(cornerRadius: QuotioTheme.Radius.sm, style: .continuous)
-                    .fill(isHovered ? QuotioTheme.Colors.cardElevated(for: colorScheme).opacity(0.6) : Color.clear)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        // 选中状态同时交给系统辅助功能，读屏不依赖圆形图标或强调色。
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .onHover { hovering in
-            withAnimation(.easeInOut(duration: 0.12)) {
-                isHovered = hovering
-            }
-        }
     }
 }
 

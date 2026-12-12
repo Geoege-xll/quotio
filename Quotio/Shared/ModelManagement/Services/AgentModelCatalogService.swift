@@ -25,6 +25,31 @@ nonisolated enum AgentModelCatalogService {
             return Self(catalog: catalog.map(enrich), candidates: candidates.map(enrich))
         }
     }
+    /// 仪表盘与配置页使用同一注册投影。仅补充原目录的名称及来源，其他字段原样保留。
+    @concurrent
+    static func registeredLocalCatalog(_ entries: [ModelCatalogEntry], client: ManagementAPIClient,
+                                       configuredProviders: [CustomProvider]) async throws -> [ModelCatalogEntry] {
+        guard !entries.isEmpty else { return entries }
+        let sources = try await AgentModelSourceCatalog.readSources(client: client, configuredProviders: configuredProviders)
+        return registeredLocalCatalog(entries, sources: sources)
+    }
+
+    static func registeredLocalCatalog(_ entries: [ModelCatalogEntry], sources: AgentModelSourceCatalog.SourceSnapshot,
+                                       usedPriorAccounts: Bool = false) -> [ModelCatalogEntry] {
+        let models = ModelCatalog.agentSetupModels(from: ModelCatalog.displayEntries(entries))
+        let selection = AgentModelSourceCatalog.projecting(.init(catalog: models, candidates: []),
+            sources: sources, usedPriorAccounts: usedPriorAccounts)
+        let byID = Dictionary(uniqueKeysWithValues: selection.catalog.map { ($0.id, $0) })
+        return entries.map { entry in
+            guard let model = byID[entry.id] else { return entry }
+            var result = entry
+            result.name = model.name
+            result.displaySource = model.displaySource
+            result.sourceIssue = model.sourceIssue
+            return result
+        }
+    }
+
     /// 只接受原 HTTP 200 及合法目录正文；空列表如实返回，错误如实抛出，不读取候选静态兜底。
     @concurrent
     static func fetchModelCatalog(proxyURL: String, apiKey: String, session: URLSession? = nil,

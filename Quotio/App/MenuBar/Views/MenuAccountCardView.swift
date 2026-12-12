@@ -275,7 +275,7 @@ struct MenuAccountCardView: View {
                         ProgressView()
                             .controlSize(.mini)
                     }
-                    Text("antigravity.useInIDE".localized() + " " + "→".localized())
+                    Text("antigravity.useInIDE".localized() + " →")
                         .font(.system(size: 10, weight: .semibold, design: .rounded))
                 }
                 .foregroundStyle(.secondary)
@@ -395,23 +395,6 @@ struct MenuAccountCardView: View {
     }
     
     private var displayStyle: QuotaDisplayStyle { settings.quotaDisplayStyle }
-    
-    private func formatLocalTime(_ isoString: String) -> String {
-        // Try parsing with fractional seconds first, then standard format
-        let isoFormatterWithFractional = ISO8601DateFormatter()
-        isoFormatterWithFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-
-        let isoFormatterStandard = ISO8601DateFormatter()
-        isoFormatterStandard.formatOptions = [.withInternetDateTime]
-
-        guard let date = isoFormatterWithFractional.date(from: isoString)
-              ?? isoFormatterStandard.date(from: isoString) else { return "" }
-
-        let formatter = DateFormatter()
-        formatter.dateStyle = .medium
-        formatter.timeStyle = .short
-        return formatter.string(from: date)
-    }
 }
 
 private struct FactoryDroidMenuSectionHeader: View {

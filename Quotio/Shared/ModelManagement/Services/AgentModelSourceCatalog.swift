@@ -1,95 +1,212 @@
 import Foundation
 
-/// 将 CPA 当前启用凭据的模型注册信息投影到实时目录，既不补型号，也不改变路由。
-/// 只有原配置 VM 确认同一 CPA 后才调用；管理认证仍由注入的 v8 客户端负责，
-/// 不向用户配置的外部服务发送管理密钥，也不新增状态、缓存或后台任务。
+/// 来源是同一 CPA 注册元数据与实际客户端目录的交集，不产生模型 ID 或可指定账号的路由。
 nonisolated enum AgentModelSourceCatalog {
     struct Registration: Sendable {
         let credentialID: String
         let platform: String
         let account: String?
         let models: [AuthFileModelInfo]
-        // 仅记录可证实的 OAuth 渠道，避免把 API Key 的注册当成 OAuth 别名的依据。
+        var accountRegistration: AvailableModel.AccountRegistration? = nil
+        /// 别名页只有在凭据类型或存储来源得到确认时，才可把注册模型用作 OAuth 候选。
         var oauthChannel: String? = nil
     }
 
-    @concurrent
-    static func enrich(_ selection: AgentModelCatalogService.Selection, client: ManagementAPIClient) async throws
-        -> AgentModelCatalogService.Selection {
-        let snapshot = try await runtimeRegistrations(client: client)
-        // 即使已扫描所有返回的凭据，v8.1.8 也可能不列出配置内 API Key；不能据此标注某一账号独占。
-        return projecting(selection, registrations: snapshot.registrations, complete: snapshot.complete,
-                          includesAllRuntimeSources: false)
+    /// 成功枚举 OAuth 后，缺失或停用的账号也在查证范围内；仅保留无法查证的文件身份。
+    /// 自定义账号由解析器逐组记录核实范围。两类来源各自报告覆盖度，展示的 partial 不参与判定。
+    struct SourceSnapshot: Sendable {
+        var registrations: [Registration] = []
+        var uncheckedRuntimeAccounts: Set<String>?
+        var checkedConfiguredAccounts: Set<String> = []
+        var issue: AvailableModel.SourceIssue?
+
+        func checked(_ accountID: String) -> Bool {
+            if accountID.hasPrefix("runtime:") {
+                return uncheckedRuntimeAccounts?.contains(accountID) == false
+            }
+            return checkedConfiguredAccounts.contains(accountID)
+        }
+
+        func accountsByModel() -> [String: Set<String>] {
+            var accounts: [String: Set<String>] = [:]
+            for registration in registrations {
+                guard let account = registration.accountRegistration else { continue }
+                for model in registration.models { accounts[model.id, default: []].insert(account.id) }
+            }
+            return accounts
+        }
     }
 
-    /// 模型归属和 OAuth 别名复用同一轮凭据注册读取，并分别使用自己的投影规则。
+    @concurrent
+    static func enrich(_ selection: AgentModelCatalogService.Selection, client: ManagementAPIClient,
+                       configuredProviders: [CustomProvider] = []) async throws -> AgentModelCatalogService.Selection {
+        guard !selection.catalog.isEmpty else { return selection }
+        return projecting(selection, sources: try await readSources(client: client, configuredProviders: configuredProviders))
+    }
+
+    @concurrent
+    static func readSources(client: ManagementAPIClient, configuredProviders: [CustomProvider]) async throws -> SourceSnapshot {
+        async let oauth = oauthMetadata(client: client)
+        async let configured = configMetadata(client: client, providers: configuredProviders)
+        let (files, configuration) = try await (oauth, configured)
+        try Task.checkCancellation()
+        let issue: AvailableModel.SourceIssue? = [files.issue, configuration.issue].contains(.timedOut)
+            ? .timedOut : files.issue ?? configuration.issue
+        return SourceSnapshot(registrations: files.registrations + configuration.registrations,
+            uncheckedRuntimeAccounts: files.uncheckedRuntimeAccounts,
+            checkedConfiguredAccounts: configuration.checkedConfiguredAccounts, issue: issue)
+    }
+
+    /// 别名候选只需要运行时凭据的注册信息，无需读取或接管本地提供商配置。
     @concurrent
     static func runtimeRegistrations(client: ManagementAPIClient) async throws -> (registrations: [Registration], complete: Bool) {
-        let allFiles = try await client.fetchAuthFiles()
-        let files = allFiles.filter { !$0.disabled && !$0.unavailable }
-        var registrations: [Registration] = []
-        var complete = true
-        // 复用调用者的结构化任务；每批至多四个读取，不为每次刷新建立后台消费者或无限并发。
+        let snapshot = try await oauthMetadata(client: client)
+        return (snapshot.registrations, snapshot.issue == nil)
+    }
+
+    static func projecting(_ selection: AgentModelCatalogService.Selection, sources: SourceSnapshot,
+                           usedPriorAccounts: Bool = false)
+        -> AgentModelCatalogService.Selection {
+        let issue = sources.issue ?? (usedPriorAccounts ? .partial : nil)
+        // 完整的两次管理读取也不能枚举所有动态来源（例如无显式列表的密钥），因此永不声明独占。
+        return projecting(selection, registrations: sources.registrations, complete: issue == nil,
+                          includesAllRuntimeSources: false, sourceIssue: issue)
+    }
+
+    @concurrent
+    private static func configMetadata(client: ManagementAPIClient, providers: [CustomProvider]) async throws -> SourceSnapshot {
+        guard !providers.isEmpty else { return SourceSnapshot() }
+        do {
+            let (yaml, _) = try await client.fetchVersionedConfigYAML()
+            let (registrations, checkedAccounts) = try CustomProviderService.configuredModelRegistrations(
+                yaml: yaml, providers: providers)
+            return SourceSnapshot(registrations: registrations, checkedConfiguredAccounts: checkedAccounts)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return SourceSnapshot(issue: issue(for: error))
+        }
+    }
+
+    @concurrent
+    private static func oauthMetadata(client: ManagementAPIClient) async throws -> SourceSnapshot {
+        let allFiles: [AuthFile]
+        do {
+            allFiles = try await client.fetchAuthFiles()
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return SourceSnapshot(issue: issue(for: error))
+        }
+
+        // CPA 查询同时接受 ID 和文件名。每条记录对同一值只计一次，避免 ID 等于文件名时误判歧义。
+        // 必须在过滤前统计，停用或不可用的记录仍可能与可用记录的查询参数冲突。
+        var lookupCounts: [String: Int] = [:]
+        for file in allFiles {
+            lookupCounts[file.id, default: 0] += 1
+            if file.name != file.id { lookupCounts[file.name, default: 0] += 1 }
+        }
+        let files = allFiles.filter {
+            !$0.disabled && !$0.unavailable && $0.runtimeOnly != true
+                && $0.accountType?.lowercased().replacingOccurrences(of: "_", with: "-") != "api-key"
+        }
+        var result = SourceSnapshot(uncheckedRuntimeAccounts: [])
+        // 复用结构化任务；每批至多四个请求，歧义 ID 不用文件名猜测。
         for start in stride(from: 0, to: files.count, by: 4) {
             try Task.checkCancellation()
-            let batch = Array(files[start..<min(start + 4, files.count)])
-            let results = try await withThrowingTaskGroup(of: Registration?.self) { group in
+            let batch = files[start..<min(start + 4, files.count)]
+            let results = try await withThrowingTaskGroup(of: SourceSnapshot.self) { group in
                 for file in batch {
-                    // v8 的 name 参数同时接受 ID 和文件名。不同账号可能同名，因此优先传原始 ID；
-                    // 缺 ID 的兼容回退或 ID 与其他文件名碰撞时不能证明精确来源，整轮不冒充完整快照。
-                    // 此处只使用 API 原始列表，不把目录去重生成的本地合成 ID 发送给后端。
-                    let matches = allFiles.filter { $0.id == file.id || $0.name == file.id }
-                    guard !file.id.isEmpty, matches.count == 1 else { complete = false; continue }
+                    let id = "runtime:\(file.id)"
+                    guard !file.id.isEmpty, lookupCounts[file.id] == 1 else {
+                        result.uncheckedRuntimeAccounts?.insert(id)
+                        if result.issue == nil { result.issue = .partial }
+                        continue
+                    }
                     group.addTask {
                         do {
                             let models = try await client.fetchAuthFileModels(name: file.id)
-                            let accountType = file.accountType?.lowercased().replacingOccurrences(of: "_", with: "-")
-                            let oauthChannel = file.runtimeOnly != true && accountType != "api-key"
-                                && (file.source == "file" || accountType == "oauth") ? file.provider : nil
-                            return Registration(credentialID: file.id, platform: file.provider,
-                                account: [file.email, file.label, file.account].compactMap { $0 }
-                                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty },
-                                models: models, oauthChannel: oauthChannel)
-                        } catch is CancellationError { throw CancellationError() }
-                        catch { return nil }
+                            // CPA 文件来源或明确 OAuth 类型才能认定 Codex OAuth；单看执行族无法证明。
+                            let oauthChannel = file.source == "file" || file.accountType?.lowercased() == "oauth"
+                                ? file.provider : nil
+                            let isCodexOAuth = oauthChannel?.lowercased() == "codex"
+                            let platform = isCodexOAuth ? "Codex OAuth" : file.provider
+                            let registration = Registration(credentialID: id, platform: platform,
+                                account: nil, models: models,
+                                // 与 AccountRowData.from(authFile:) 同口径；显示时再应用当前隐私偏好。
+                                accountRegistration: .init(id: id, name: file.email ?? file.name, platform: platform),
+                                oauthChannel: oauthChannel)
+                            return SourceSnapshot(registrations: [registration])
+                        } catch is CancellationError {
+                            throw CancellationError()
+                        } catch {
+                            return SourceSnapshot(uncheckedRuntimeAccounts: [id], issue: issue(for: error))
+                        }
                     }
                 }
-                var output: [Registration?] = []
-                for try await result in group { output.append(result) }
+                var output: [SourceSnapshot] = []
+                for try await entry in group { output.append(entry) }
                 return output
             }
-            complete = complete && results.allSatisfy { $0 != nil }
-            registrations += results.compactMap { $0 }
+            for entry in results {
+                result.registrations += entry.registrations
+                if let unchecked = entry.uncheckedRuntimeAccounts {
+                    result.uncheckedRuntimeAccounts?.formUnion(unchecked)
+                }
+                if entry.issue == .timedOut || result.issue == nil { result.issue = entry.issue }
+            }
         }
-        return (registrations, complete)
+        return result
     }
 
-    /// 精确匹配注册 ID，不按 owned_by、模型名称或账号邮箱推断支持关系。
-    /// 查询部分失败时保持目录原有归属，不能凭不完整的账号集合声称已确认固定账号或账号池。
+    private static func issue(for error: Error) -> AvailableModel.SourceIssue {
+        (error as? URLError)?.code == .timedOut ? .timedOut : .partial
+    }
+
+    /// 每个实际 ID 只保留一条候选，同时保存所有确证来源。部分读取失败不抹去正向证据。
     static func projecting(_ selection: AgentModelCatalogService.Selection, registrations: [Registration], complete: Bool,
-                           includesAllRuntimeSources: Bool = true)
+                           includesAllRuntimeSources: Bool = true, sourceIssue: AvailableModel.SourceIssue? = nil)
         -> AgentModelCatalogService.Selection {
+        // 同时建立来源与显示名索引，供目录和选择器共用。一个账号重复声明同一模型时，
+        // 只登记一次来源，但仍收集所有非空名称以识别冲突，避免误选其中一个名称。
+        var byID: [String: [Registration]] = [:]
+        var namesByID: [String: Set<String>] = [:]
+        for registration in registrations {
+            var seen = Set<String>()
+            for model in registration.models {
+                if seen.insert(model.id).inserted { byID[model.id, default: []].append(registration) }
+                if let name = model.displayName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+                    namesByID[model.id, default: []].insert(name)
+                }
+            }
+        }
         func project(_ model: AvailableModel) -> AvailableModel {
             var result = model
-            let matches = registrations.filter { $0.models.contains { $0.id == model.id } }
-            guard !matches.isEmpty, complete else { return result }
-            let platforms = Array(Set(matches.map(\.platform).filter { !$0.isEmpty })).sorted()
+            result.sourceIssue = sourceIssue ?? (includesAllRuntimeSources ? nil : .unconfirmed)
+            result.displaySource = nil
+            guard let matches = byID[model.id] else { return result }
+            result.sourceIssue = sourceIssue
+            let platforms = Set(matches.map(\.platform).filter { !$0.isEmpty }).sorted()
+            guard !platforms.isEmpty else { return result }
             let identities = Set(matches.map(\.credentialID))
             let accounts = Set(matches.compactMap(\.account))
-            let single = includesAllRuntimeSources && identities.count == 1 && accounts.count == 1 && platforms.count == 1
+            let single = complete && includesAllRuntimeSources && identities.count == 1 && accounts.count == 1 && platforms.count == 1
+            let groupedAccounts = AvailableModel.AccountRegistration.ordered(matches.compactMap(\.accountRegistration))
             result.displaySource = .init(platforms: platforms, account: single ? accounts.first : nil,
-                                         isAccountPool: identities.count > 1)
-            // 相同 ID 的来源名称不一致时保持目录已有名称，不任意挑一个账号的标题。
-            let names = Set(matches.flatMap(\.models).filter { $0.id == model.id }.compactMap(\.displayName)
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
-            if names.count == 1, let name = names.first { result = replacingName(result, with: name) }
+                                         isAccountPool: identities.count > 1 && platforms.count == 1,
+                                         accounts: groupedAccounts.isEmpty ? nil : groupedAccounts)
+            if let names = namesByID[model.id], names.count == 1, let name = names.first {
+                result = .init(id: model.id, name: name, provider: model.provider, isDefault: model.isDefault,
+                               displayPlatform: model.displayPlatform, displaySource: result.displaySource,
+                               contextWindow: model.contextWindow, sourceIssue: sourceIssue)
+            }
             return result
         }
-        return .init(catalog: selection.catalog.map(project), candidates: selection.candidates.map(project))
+        return .init(catalog: unique(selection.catalog).map(project), candidates: unique(selection.candidates).map(project))
     }
 
-    private static func replacingName(_ model: AvailableModel, with name: String) -> AvailableModel {
-        .init(id: model.id, name: name, provider: model.provider, isDefault: model.isDefault,
-              displayPlatform: model.displayPlatform, displaySource: model.displaySource, contextWindow: model.contextWindow)
+    private static func unique(_ models: [AvailableModel]) -> [AvailableModel] {
+        var seen = Set<String>()
+        return models.filter { !$0.id.isEmpty && seen.insert($0.id).inserted }
     }
 }

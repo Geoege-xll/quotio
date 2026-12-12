@@ -5,16 +5,21 @@ struct AvailableModelsSection: View {
     @Environment(QuotaViewModel.self) private var viewModel
     @Environment(\.colorScheme) private var colorScheme
     @State private var expanded = false
-    @State private var selectedModel: ModelCatalogEntry?
+    @State private var selectedModel: ModelButtonIdentity?
     @State private var copyFeedback: String?
     @State private var refreshID = UUID()
-    @FocusState private var focusedModelID: String?
+    @FocusState private var focusedModelID: ModelButtonIdentity?
     @FocusState private var detailCloseFocused: Bool
     var onShowDetails: () -> Void = {}
 
     private var state: ModelCatalogState { viewModel.modelCatalog }
+    private var hidingSensitiveInfo: Bool { viewModel.menuBarSettings.hideSensitiveInfo }
     private var isProxyRunning: Bool { viewModel.proxyManager.proxyStatus.running }
     private var groups: [ModelCatalogGroup] { ModelCatalog.groups(state.entries) }
+    private struct ModelButtonIdentity: Hashable {
+        let group: ModelCatalogGroup.Identity
+        let modelID: String
+    }
     // 任何启停、全页刷新或目录刷新都会取消旧 task；ViewModel 另有令牌防护，不依赖网络遵守取消。
     private var loadIdentity: String {
         "\(viewModel.proxyManager.runtimeSessionID)-\(isProxyRunning)-\(viewModel.dashboardRefreshID)-\(refreshID)"
@@ -81,8 +86,9 @@ struct AvailableModelsSection: View {
                     HStack(spacing: 7) {
                         ProviderGroupBrandBadge(ownerName: group.owner ?? "")
 
-                        // 展示名统一走品牌归一：英文标识规范大小写，跨协议第三方模型已按 ID 校准。
-                        Text(group.owner.map(ProviderDisplayName.normalize(_:)) ?? "availableModels.unknownOwner".localized())
+                        // 账号名沿用账号管理显示；外部目录的品牌名沿用原归一规则。
+                        Text(group.account?.displayName(hidingSensitiveInfo: hidingSensitiveInfo)
+                             ?? group.owner.map(ProviderDisplayName.normalize(_:)) ?? "availableModels.unknownOwner".localized())
                             .font(.subheadline.weight(.semibold))
 
                         Text(String(group.entries.count))
@@ -95,12 +101,12 @@ struct AvailableModelsSection: View {
 
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 210), spacing: 8)], spacing: 8) {
                         ForEach(group.visibleEntries(expanded: expanded)) { entry in
-                            modelButton(entry)
+                            modelButton(entry, identity: ModelButtonIdentity(group: group.id, modelID: entry.id))
                         }
                     }
                 }
             }
-            if let entry = selectedModel, state.entries.contains(entry) { modelDetail(entry) }
+            if let entry = state.entries.first(where: { $0.id == selectedModel?.modelID }) { modelDetail(entry) }
             Text("availableModels.ownerNote".localized()).font(.caption2).foregroundStyle(.secondary)
             catalogFooter
         }
@@ -125,8 +131,8 @@ struct AvailableModelsSection: View {
     }
 
     private var displayedCount: some View {
-        // 计数取自各组实际可见条目，与网格使用相同折叠规则，不推算或漏计未分配归属的模型。
-        let visibleCount = groups.reduce(0) { $0 + $1.visibleEntries(expanded: expanded).count }
+        // 一个模型可在多个账号组出现，页脚与总数都按请求 ID 去重。
+        let visibleCount = Set(groups.flatMap { $0.visibleEntries(expanded: expanded).map(\.id) }).count
         return Text(String(format: "availableModels.displayedCount".localized(), visibleCount, state.entries.count))
             .font(.caption).foregroundStyle(.secondary)
             .fixedSize(horizontal: true, vertical: false)
@@ -161,9 +167,9 @@ struct AvailableModelsSection: View {
         }
     }
 
-    private func modelButton(_ entry: ModelCatalogEntry) -> some View {
+    private func modelButton(_ entry: ModelCatalogEntry, identity: ModelButtonIdentity) -> some View {
         Button {
-            selectedModel = entry
+            selectedModel = identity
             copyFeedback = nil
             // 等待详情进入当前视图树，再转移键盘焦点并通知外层滚动容器显示结果。
             Task { @MainActor in
@@ -183,7 +189,7 @@ struct AvailableModelsSection: View {
             .background(QuotioTheme.Colors.cardTag(for: colorScheme), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .buttonStyle(.plain)
-        .focused($focusedModelID, equals: entry.id)
+        .focused($focusedModelID, equals: identity)
         .accessibilityLabel(entry.id)
         .accessibilityHint("availableModels.details".localized())
         .help(entry.id)
@@ -197,8 +203,8 @@ struct AvailableModelsSection: View {
                 Spacer()
                 Button("action.close".localized()) {
                     detailCloseFocused = false
+                    focusedModelID = selectedModel
                     selectedModel = nil
-                    focusedModelID = entry.id
                 }
                 .focused($detailCloseFocused)
             }
@@ -207,6 +213,12 @@ struct AvailableModelsSection: View {
             Text(String(format: "availableModels.owner".localized(),
                         entry.displayOwner.map(ProviderDisplayName.normalize(_:)) ?? "availableModels.unknownOwner".localized()))
                 .font(.caption).textSelection(.enabled)
+            if entry.displaySource != nil || entry.sourceIssue != nil {
+                Text(AvailableModel.registrationDescription(source: entry.displaySource, issue: entry.sourceIssue,
+                                                            hidingSensitiveInfo: hidingSensitiveInfo))
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            }
             HStack {
                 Button("availableModels.copyID".localized()) {
                     NSPasteboard.general.clearContents()

@@ -33,5 +33,5 @@
 - 应用装配、导航、菜单栏放在 `Quotio/App`；业务页面和专用服务放在 `BusinessModules`；跨业务能力与通用 UI 放在 `Shared`；外部 API、进程、安全和系统接入放在 `Infrastructure`；本地化与 Assets 放在 `Resources`。
 - 客户端配置归 `AgentConfiguration`，会话／技能／存储归 `Workspace`；路由中心位于 `Dashboard/Routing`，公共 CPA 账本位于 `Shared/Analytics/CPA`。
 - `QuotioTests` 同步业务归属，公共离线 HTTP 夹具在 `Support/Networking/LifecycleHTTPFixture.swift`。类名与 `QuotioPlusTests` Target 不变，继续只执行直接相关定向测试。
-- 第一轮目录规整后，第二轮第一批已将 `Models.swift`、`MenuBarSettings.swift`、`AgentModels.swift` 的公共模型及纯规则按完整声明拆分；当前入口见目录规范及[实施记录](docs/features/public-model-split-2026-10-15.md)。
+- 第一轮目录规整后，第二轮第一批已将 `Models.swift`、`MenuBarSettings.swift`、`AgentModels.swift` 的公共模型及纯规则按完整声明拆分；当前入口见目录规范及[实施记录](https://github.com/Geoege-xll/quotio/blob/78dbedd44757c07a8cb6b79dd956444aa3a7cc33/docs/features/public-model-split-2026-10-15.md)。
 - `QuotaViewModel.swift` 等状态文件、Task、单例和 manager 所有权继续保持原样；不因模型归位改变配置键、历史兼容和运行时数据位置。新增或优化代码加入详细中文注释。

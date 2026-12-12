@@ -25,13 +25,27 @@ final class ProxyStorageManager {
     private let proxyDir: URL
     private static let binaryName = "CLIProxyAPI"
     
-    private init() {
-        guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
-            fatalError("Application Support directory not found")
-        }
-        self.proxyDir = appSupport.appendingPathComponent("Quotio/proxy")
-        try? fileManager.createDirectory(at: proxyDir, withIntermediateDirectories: true)
+    /// 配置和版本库使用同一个用户目录。系统未返回搜索路径时仍定位到 macOS 的
+    /// 用户级 Application Support，不能把包含密钥的配置改存到临时目录或当前目录。
+    nonisolated static func quotioDirectory(
+        applicationSupport: URL? = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> URL {
+        let root = applicationSupport ?? home.appendingPathComponent("Library/Application Support", isDirectory: true)
+        return root.appendingPathComponent("Quotio", isDirectory: true)
     }
+
+    private init() {
+        // 路径查询无需写磁盘。首次安装由 installVersion 创建完整目录并向调用方报告错误。
+        self.proxyDir = Self.quotioDirectory().appendingPathComponent("proxy", isDirectory: true)
+    }
+
+    #if DEBUG
+    /// 离线测试仅在隔离的临时版本库中创建链接，不读取或切换用户安装的 CPA。
+    init(testingDirectory: URL) {
+        self.proxyDir = testingDirectory
+    }
+    #endif
     
     // MARK: - Public Properties
     
@@ -59,7 +73,7 @@ final class ProxyStorageManager {
         
         do {
             let destination = try fileManager.destinationOfSymbolicLink(atPath: currentSymlink.path)
-            let versionDir = URL(fileURLWithPath: destination, relativeTo: proxyDir)
+            let versionDir = URL(fileURLWithPath: destination, relativeTo: upstreamDirectory)
             let versionName = versionDir.lastPathComponent
             
             if versionName.hasPrefix("v") {
@@ -166,29 +180,30 @@ final class ProxyStorageManager {
         }
     }
     
-    /// Set the current version by updating the symlink.
-    /// - Parameter version: The version to make active
+    /// 激活和回滚共用同一路径。新版本必须有可执行文件，不能先删掉仍能使用的 current。
+    /// 如果旧链接的目标已丢失，fileExists 会误判链接不存在，直接原子替换仍能修复它。
     func setCurrentVersion(_ version: String) throws {
-        let currentSymlink = currentSymlink
-        let versionDir = upstreamDirectory.appendingPathComponent("v\(version)")
-        
-        // Verify version exists
-        guard fileManager.fileExists(atPath: versionDir.path) else {
+        guard !version.isEmpty, !version.contains("/"), !version.contains("\0"),
+              let binary = getBinaryPath(for: version), fileManager.isExecutableFile(atPath: binary),
+              try fileManager.attributesOfItem(atPath: binary)[.type] as? FileAttributeType == .typeRegular else {
             throw ProxyUpgradeError.installationFailed("Version \(version) is not installed")
         }
-        
-        // Remove existing symlink
-        if fileManager.fileExists(atPath: currentSymlink.path) {
-            try fileManager.removeItem(at: currentSymlink)
+        let current = currentSymlink
+        // 不删除用户在同名位置放置的普通文件或目录，尤其不能递归删除整个版本目录。
+        do {
+            let type = try fileManager.attributesOfItem(atPath: current.path)[.type] as? FileAttributeType
+            guard type == .typeSymbolicLink else { throw CocoaError(.fileWriteFileExists) }
+        } catch CocoaError.fileReadNoSuchFile {
+            // 首次安装，允许创建链接。
         }
-        
-        // Create new symlink (use relative path for portability)
-        try fileManager.createSymbolicLink(
-            at: currentSymlink,
-            withDestinationURL: versionDir
-        )
+        let temporary = upstreamDirectory.appendingPathComponent(".current-\(UUID().uuidString)")
+        try fileManager.createSymbolicLink(atPath: temporary.path, withDestinationPath: "v\(version)")
+        defer { try? fileManager.removeItem(at: temporary) }
+        guard rename(temporary.path, current.path) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
     }
-    
+
     /// Delete an installed version.
     /// - Parameter version: The version to delete
     /// - Throws: If trying to delete the current version
@@ -265,7 +280,7 @@ final class ProxyStorageManager {
     // MARK: - Private Helpers
 
     private var upstreamDirectory: URL {
-        proxyDir.appendingPathComponent("upstream")
+        proxyDir.appendingPathComponent("upstream", isDirectory: true)
     }
 
     private var currentSymlink: URL {

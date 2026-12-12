@@ -17,7 +17,7 @@ MODE="run"
 usage() {
     echo "Usage: $0 [--debug|--logs|--telemetry|--verify]"
     echo ""
-    echo "Build the Debug app, stop any running ${TARGET_NAME} process, and launch the fresh build."
+    echo "Build the Debug app, stop only this checkout's previous Debug instance, and launch the fresh build."
     echo "  --debug      launch the app binary under lldb"
     echo "  --logs       launch and stream logs for the app process"
     echo "  --telemetry  launch and stream logs for subsystem ${BUNDLE_ID}"
@@ -67,10 +67,15 @@ if [ ! -d "${APP_PATH}" ]; then
     exit 1
 fi
 
-echo "==> Stopping any running ${TARGET_NAME} process"
-pkill -x "${TARGET_NAME}" 2>/dev/null || true
 BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${APP_PATH}/Contents/Info.plist")"
-sleep 0.5
+
+# 正式版与调试版可能共用进程名和 Bundle ID。只允许控制当前仓库实际构建出的二进制。
+debug_app_instance() {
+    /usr/bin/xcrun swift "${PROJECT_DIR}/scripts/debug_app_instance.swift" "$1" "${BUNDLE_ID}" "${APP_BINARY}"
+}
+
+echo "==> Checking this checkout's Debug instance"
+debug_app_instance stop
 
 case "${MODE}" in
     run)
@@ -92,11 +97,7 @@ case "${MODE}" in
         ;;
     verify)
         /usr/bin/open -n "${APP_PATH}"
-        sleep 1
-        if ! pgrep -x "${TARGET_NAME}" >/dev/null; then
-            echo "error: ${TARGET_NAME} did not start" >&2
-            exit 1
-        fi
+        debug_app_instance verify
         echo "==> ${TARGET_NAME} is running"
         ;;
 esac

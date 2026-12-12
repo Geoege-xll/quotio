@@ -23,6 +23,7 @@ struct GLMAPIKeySheet: View {
     @State private var weightEntries = [CustomAPIKeyEntry(apiKey: "")]
     @State private var weightDrafts: [UUID: String] = [:]
     @State private var observedWeights: [UUID: Int] = [:]
+    @State private var modelSelection = ProviderModelSelection()
 
     // 测试状态仍归本弹窗，两个弹窗只复用纯值提交规则，避免迟到响应覆盖新输入。
     @State private var connectionTest = ProviderConnectionTestState()
@@ -31,6 +32,16 @@ struct GLMAPIKeySheet: View {
 
     @State private var validationError: String?
     @State private var showValidationAlert = false
+
+    // 旧账号保存的自定义基址应继续使用，只有主动切换节点才改写。
+    private var effectiveBaseURL: String {
+        if let provider, endpoint == initialEndpoint, !provider.baseURL.isEmpty { return provider.baseURL }
+        return endpoint.baseURL
+    }
+
+    private var initialEndpoint: GLMEndpoint {
+        provider?.baseURL.contains("bigmodel.cn") == true ? .bigmodel : .zai
+    }
 
     private var isEditing: Bool {
         provider != nil
@@ -46,6 +57,8 @@ struct GLMAPIKeySheet: View {
                 VStack(alignment: .leading, spacing: 18) {
                     apiKeySection
                     endpointSection
+                    ProviderModelMappingSection(selection: $modelSelection, type: .glmCompatibility,
+                        baseURL: Binding(get: { effectiveBaseURL }, set: { _ in }), apiKey: $apiKey)
                     testConnectionSection
                     CPAProviderWeightsSection(keys: weightEntries, observed: observedWeights, drafts: $weightDrafts)
                 }
@@ -234,15 +247,15 @@ struct GLMAPIKeySheet: View {
             return
         }
 
-        let request = connectionTest.begin(baseURL: endpoint.baseURL, apiKey: trimmedKey)
+        let request = connectionTest.begin(baseURL: effectiveBaseURL, apiKey: trimmedKey)
         Task {
             do {
                 let outcome = try await CustomProviderService.testConnection(
                     providerType: .glmCompatibility, baseURL: request.baseURL, apiKey: request.apiKey)
-                connectionTest.complete(request, baseURL: endpoint.baseURL, apiKey: apiKey,
+                connectionTest.complete(request, baseURL: effectiveBaseURL, apiKey: apiKey,
                     result: .init(success: outcome.success, latencyMs: outcome.latencyMs, message: "OK"))
             } catch {
-                connectionTest.complete(request, baseURL: endpoint.baseURL, apiKey: apiKey,
+                connectionTest.complete(request, baseURL: effectiveBaseURL, apiKey: apiKey,
                     result: .init(success: false, latencyMs: nil, message: error.localizedDescription))
             }
         }
@@ -284,12 +297,8 @@ struct GLMAPIKeySheet: View {
             apiKey = firstKey.apiKey
         }
 
-        // Determine endpoint from base URL
-        if provider.baseURL.contains("bigmodel.cn") {
-            endpoint = .bigmodel
-        } else {
-            endpoint = .zai
-        }
+        endpoint = initialEndpoint
+        modelSelection.mappings = provider.models
     }
 
     private func saveProvider() {
@@ -308,6 +317,8 @@ struct GLMAPIKeySheet: View {
             endpoint: endpoint
         )
 
+        newProvider.baseURL = effectiveBaseURL
+
         do {
             let weighted = try CustomAPIKeyEntry.applyingRoutingWeights(weightEntries, drafts: weightDrafts, observed: observedWeights)
             for index in newProvider.apiKeys.indices {
@@ -324,7 +335,12 @@ struct GLMAPIKeySheet: View {
             return
         }
 
-        onSave(newProvider)
+        guard let updated = modelSelection.applying(to: newProvider, existing: provider) else {
+            validationError = "customProviders.models.required".localized()
+            showValidationAlert = true
+            return
+        }
+        onSave(updated)
         dismiss()
     }
 }

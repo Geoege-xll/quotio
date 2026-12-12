@@ -186,8 +186,7 @@ nonisolated enum CodexUsageMapper {
     private static func analytics(from json: [String: Any]?) -> QuotaAnalytics? {
         guard let json else { return nil }
         var rows: [QuotaAnalyticsRow] = []
-        if let credits = creditsRemaining(from: json) {
-            let creditCount = Int(max(0, credits.rounded(.down)))
+        if let credits = creditsRemaining(from: json), let creditCount = Int(exactly: credits.rounded(.down)) {
             rows.append(QuotaAnalyticsRow(
                 id: "codex-extra-usage",
                 title: "Extra Usage",
@@ -206,7 +205,7 @@ nonisolated enum CodexUsageMapper {
 
     private static func creditsRemaining(from json: [String: Any]) -> Double? {
         guard let credits = json["credits"] as? [String: Any] else { return nil }
-        if let balance = doubleValue(credits["balance"]) {
+        if let balance = QuotaResponseValue.number(credits["balance"]) {
             return max(0, balance)
         }
         if credits["has_credits"] as? Bool == false {
@@ -217,12 +216,12 @@ nonisolated enum CodexUsageMapper {
 
     private static func resetCreditsCount(from json: [String: Any]) -> Int? {
         guard let resets = json["rate_limit_reset_credits"] as? [String: Any],
-              let count = doubleValue(resets["available_count"]),
+              let count = QuotaResponseValue.number(resets["available_count"]),
               count >= 0
         else {
             return nil
         }
-        return Int(count.rounded(.down))
+        return Int(exactly: count.rounded(.down))
     }
 
     private static func formatDollars(_ value: Double) -> String {
@@ -478,19 +477,36 @@ nonisolated struct CodexProfileAnalyticsFetcher: Sendable {
         guard let stats = response.stats else { return nil }
 
         var rows: [QuotaAnalyticsRow] = []
-        let calendar = Calendar.current
+        // 服务端的日期键是公历日期。以本机时区确定今天，避免系统切换其他历法后日期键对不上。
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .current
         let today = dayString(now, calendar: calendar)
         let yesterday = dayString(calendar.date(byAdding: .day, value: -1, to: now) ?? now, calendar: calendar)
-        let bucketsByDate = Dictionary(uniqueKeysWithValues: stats.dailyUsageBuckets.map { ($0.date, $0.tokens) })
+        // 既支持日期也支持带时间的键，归一化后可能重名。相同日汇总只取一次；
+        // 同日数值冲突时没有可靠的先后顺序，不推测总量，也不让重复键触发运行时异常。
+        let grouped = Dictionary(grouping: stats.dailyUsageBuckets, by: \.date)
+        let bucketsByDate = grouped.compactMapValues { entries -> Int? in
+            guard let first = entries.first, entries.allSatisfy({ $0.tokens == first.tokens }) else { return nil }
+            return first.tokens
+        }
 
         rows.append(dayRow(id: "today", title: "Today", tokens: bucketsByDate[today]))
         rows.append(dayRow(id: "yesterday", title: "Yesterday", tokens: bucketsByDate[yesterday]))
 
-        let latest30 = stats.dailyUsageBuckets.sorted { $0.date > $1.date }.prefix(30)
-        let last30Tokens = latest30.reduce(0) { $0 + $1.tokens }
-        rows.append(last30Tokens > 0
-            ? QuotaAnalyticsRow(id: "last-30-days", title: "Last 30 Days", value: tokenLabel(last30Tokens))
-            : .noData(id: "last-30-days", title: "Last 30 Days"))
+        // 从今天按自然日回推，稀疏历史不能用第 31 天以前的记录补齐，未来记录也不进入总量。
+        // 单日冲突或累加溢出时仅隐藏受影响的汇总，保留其余可核对的数据。
+        var total: Int? = 0
+        for offset in 0..<30 {
+            guard let date = calendar.date(byAdding: .day, value: -offset, to: now) else { continue }
+            let key = dayString(date, calendar: calendar)
+            guard grouped[key] != nil else { continue }
+            guard let value = bucketsByDate[key], let sum = total?.addingReportingOverflow(value), !sum.overflow else {
+                total = nil
+                break
+            }
+            total = sum.partialValue
+        }
+        rows.append(dayRow(id: "last-30-days", title: "Last 30 Days", tokens: total))
 
         appendTokenRow(&rows, id: "codex-lifetime-tokens", title: "Lifetime Tokens", value: stats.lifetimeTokens)
         appendTokenRow(&rows, id: "codex-peak-daily", title: "Peak Daily", value: stats.peakDailyTokens)
@@ -498,15 +514,15 @@ nonisolated struct CodexProfileAnalyticsFetcher: Sendable {
         appendDaysRow(&rows, id: "codex-current-streak", title: "Current Streak", value: stats.currentStreakDays)
         appendDaysRow(&rows, id: "codex-longest-streak", title: "Longest Streak", value: stats.longestStreakDays)
 
-        let trend = stats.dailyUsageBuckets
-            .sorted { $0.date < $1.date }
+        let trend = bucketsByDate
+            .sorted { $0.key < $1.key }
             .suffix(371)
-            .map {
+            .map { date, tokens in
                 QuotaAnalyticsPoint(
-                    date: $0.date,
-                    value: Double($0.tokens),
-                    label: $0.date,
-                    valueLabel: tokenLabel($0.tokens)
+                    date: date,
+                    value: Double(tokens),
+                    label: date,
+                    valueLabel: tokenLabel(tokens)
                 )
             }
 
@@ -658,7 +674,8 @@ nonisolated struct CodexProfileAnalyticsResponse: Equatable, Sendable {
                 }
                 let input = intValue(object["input_tokens"] ?? object["inputTokens"]) ?? 0
                 let output = intValue(object["output_tokens"] ?? object["outputTokens"]) ?? 0
-                return input + output > 0 ? input + output : nil
+                let sum = input.addingReportingOverflow(output)
+                return !sum.overflow && sum.partialValue > 0 ? sum.partialValue : nil
             }
             return intValue(value)
         }
@@ -683,30 +700,14 @@ nonisolated func stringValue(_ value: Any?) -> String? {
     }
 }
 
-nonisolated func doubleValue(_ value: Any?) -> Double? {
-    switch value {
-    case let value as Double:
-        value
-    case let value as Int:
-        Double(value)
-    case let value as String:
-        Double(value)
-    default:
-        nil
+nonisolated private func intValue(_ value: Any?) -> Int? {
+    // 优先保留完整整数精度，小数仍按原规则向零截断。负计数和超出 Int 范围的值均视为缺失。
+    if let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() { return nil }
+    if let integer = (value as? Int) ?? (value as? String).flatMap(Int.init) {
+        return integer >= 0 ? integer : nil
     }
-}
-
-nonisolated func intValue(_ value: Any?) -> Int? {
-    switch value {
-    case let value as Int:
-        value
-    case let value as Double:
-        Int(value)
-    case let value as String:
-        Int(value) ?? Double(value).map(Int.init)
-    default:
-        nil
-    }
+    guard let number = QuotaResponseValue.number(value), number >= 0 else { return nil }
+    return Int(exactly: number.rounded(.towardZero))
 }
 
 nonisolated func trimmedNonEmpty(_ value: String?) -> String? {

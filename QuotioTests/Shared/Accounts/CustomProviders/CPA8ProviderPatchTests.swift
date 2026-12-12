@@ -16,10 +16,12 @@ final class CPA8ProviderPatchTests: XCTestCase {
         """
         let removal = Data(#"{"api-keys":{"openai-compatibility":[]}}"#.utf8)
         let observation = try XCTUnwrap(CustomProviderService.shared.v8CatalogObservation(source: Data(yaml.utf8), patch: removal))
-        XCTAssertTrue(observation.matches(["published", "manual-glm"], beforeWrite: true))
-        XCTAssertFalse(observation.matches(["published", "manual-glm"], beforeWrite: false), "共享或迟到目录不足以确认移除")
-        XCTAssertTrue(observation.matches(["manual-glm"], beforeWrite: false))
-        XCTAssertFalse(observation.matches(["codex/published"], beforeWrite: true), "不替目录合成前缀")
+        let expected = observation.expectation(before: ["published", "manual-glm"])
+        XCTAssertTrue(expected.hasVisibleDelta)
+        XCTAssertFalse(expected.matches(["published", "manual-glm"]), "未确认共享的迟到目录不足以确认移除")
+        XCTAssertTrue(expected.matches(["manual-glm"]))
+        XCTAssertFalse(observation.expectation(before: ["codex/published"]).hasVisibleDelta,
+                       "不替目录合成前缀")
         let withPrefix = yaml + "\n      prefix: namespaced"
         XCTAssertNil(CustomProviderService.shared.v8CatalogObservation(source: Data(withPrefix.utf8), patch: removal))
         let withExternalName = yaml.replacingOccurrences(of: " (Quotio \(id.uuidString))", with: "")
@@ -33,9 +35,94 @@ final class CPA8ProviderPatchTests: XCTestCase {
           "models":[{"name":"gpt-fixture","alias":"gpt-fixture"}]}]}}
         """.utf8)
         let official = try XCTUnwrap(CustomProviderService.shared.v8CatalogObservation(source: before, patch: officialPatch))
-        XCTAssertTrue(official.matches(["existing"], beforeWrite: true))
-        XCTAssertFalse(official.matches(["codex/gpt-fixture"], beforeWrite: false))
-        XCTAssertTrue(official.matches(["existing", "gpt-fixture"], beforeWrite: false))
+        let registered = official.expectation(before: ["existing"])
+        XCTAssertTrue(registered.hasVisibleDelta)
+        XCTAssertFalse(registered.matches(["codex/gpt-fixture"]))
+        XCTAssertTrue(registered.matches(["existing", "gpt-fixture"]))
+    }
+
+    func testManagedModelEditsWaitForExclusiveChangesAndKeepConfirmedSharedIDs() throws {
+        let id = UUID()
+        func group(_ ids: [String]) -> String {
+            let rows = ids.map { "{\"name\":\"\($0)\"}" }.joined(separator: ",")
+            return """
+            {"name":"Mixed (Quotio \(id))","keys":[{"api-key":"fixture"}],"models":[\(rows)]}
+            """
+        }
+        func config(_ groups: [String]) -> Data {
+            Data("{\"api-keys\":{\"codex\":[\(groups.joined(separator: ","))]}}".utf8)
+        }
+        func observation(from before: [String], to after: [String]) throws -> CustomProviderService.V8CatalogObservation {
+            try XCTUnwrap(CustomProviderService.shared.v8CatalogObservation(
+                source: config(before.isEmpty ? [] : [group(before)]),
+                patch: config(after.isEmpty ? [] : [group(after)])))
+        }
+
+        let added = try observation(from: ["kept"], to: ["kept", "shared", "new-exclusive"])
+        let adding = added.expectation(before: ["kept", "shared"])
+        XCTAssertTrue(adding.hasVisibleDelta)
+        XCTAssertFalse(adding.matches(["kept", "shared"]), "共享项已可见时仍须等独占项注册")
+        XCTAssertTrue(adding.matches(["kept", "shared", "new-exclusive"]))
+
+        let removed = try observation(from: ["kept", "shared", "old-exclusive"], to: ["kept"])
+        let removing = removed.expectation(before: ["kept", "shared", "old-exclusive"], priorAccounts: ["shared": ["runtime:fixture"]])
+        XCTAssertTrue(removing.hasVisibleDelta)
+        XCTAssertFalse(removing.matches(["kept", "shared", "old-exclusive"]), "写入后第一次旧目录不能作为最终结果")
+        XCTAssertTrue(removing.matches(["kept"]), "已从实际目录消失的移除项满足条件")
+        XCTAssertFalse(removing.matches(["kept", "shared"]), "裸目录不能核实仍可见项的来源")
+        XCTAssertFalse(removed.expectation(before: nil).matches(["kept", "shared"]),
+                       "观察窗口内需要等待迟到的独占 ID 消失")
+        let baseline: Set<String> = ["kept", "shared", "old-exclusive"]
+        let unresolved = removed.expectation(before: baseline)
+        let incomplete = unresolved.afterIncompleteObservation()
+        XCTAssertFalse(incomplete.hasVisibleDelta, "未收敛的观察不能宣称完整增删")
+        XCTAssertFalse(incomplete.matches(baseline), "超时或无观察时仍须拒绝写前目录")
+        XCTAssertFalse(incomplete.matches(baseline.union(["unrelated"])), "无关新增不能充当本次移除的证据")
+        let unknownBaseline = removed.expectation(before: nil)
+            .afterIncompleteObservation()
+        XCTAssertFalse(unknownBaseline.matches(baseline))
+        XCTAssertTrue(unknownBaseline.matches(["kept"]))
+
+        let two = try observation(from: ["first", "second"], to: [])
+        let removingBoth = two.expectation(before: ["first", "second"])
+            .afterIncompleteObservation()
+        XCTAssertFalse(removingBoth.matches(["second"]), "A 消失不能证明 B 已同步")
+        XCTAssertFalse(removingBoth.matches(["first"]), "B 消失也不能解除 A 的约束")
+        XCTAssertTrue(removingBoth.matches([]))
+
+        func source(_ accountID: String) -> AgentModelSourceCatalog.SourceSnapshot {
+            .init(registrations: [.init(credentialID: accountID, platform: "test", account: nil,
+                models: [.init(id: "shared", ownedBy: nil, type: nil, displayName: nil)],
+                accountRegistration: .init(id: accountID, name: "Fixture", platform: "test"))],
+                issue: .partial)
+        }
+        let absentMetadata = AgentModelSourceCatalog.SourceSnapshot(issue: .partial)
+        let stopped = AgentModelSourceCatalog.SourceSnapshot(uncheckedRuntimeAccounts: [], issue: .partial)
+        let confirmedShared = source("runtime:fixture")
+        XCTAssertFalse(incomplete.observing(["kept", "shared"], sources: absentMetadata).matches)
+        XCTAssertFalse(incomplete.observing(["kept", "shared"], sources: source("configured:\(id)")).matches,
+                       "本次编辑的账号不能证明共享")
+        XCTAssertFalse(incomplete.observing(baseline, sources: confirmedShared).matches,
+                       "共享项的正向证据只解除该 ID")
+        XCTAssertTrue(incomplete.observing(["kept", "shared"], sources: confirmedShared).matches)
+
+        let onlyShared = try observation(from: ["shared"], to: [])
+        let retaining = onlyShared.expectation(before: ["shared"], priorAccounts: ["shared": ["runtime:fixture"]])
+        XCTAssertFalse(retaining.hasVisibleDelta)
+        let unknown = retaining.observing(["shared"], sources: absentMetadata)
+        XCTAssertTrue(unknown.matches)
+        XCTAssertTrue(unknown.usedPriorAccounts)
+        let revoked = retaining.observing(["shared"], sources: stopped)
+        XCTAssertFalse(revoked.matches)
+        XCTAssertFalse(revoked.changes.observing(["shared"], sources: absentMetadata).matches,
+                       "部分失败不能让已明确失效的写前证据复活")
+        XCTAssertTrue(revoked.changes.observing([], sources: stopped).matches)
+        let replacement = revoked.changes.observing(["shared"], sources: source("runtime:other"))
+        XCTAssertTrue(replacement.matches)
+        XCTAssertFalse(replacement.usedPriorAccounts)
+        let restoring = try observation(from: [], to: ["shared"]).expectation(before: ["shared"])
+        XCTAssertFalse(restoring.hasVisibleDelta)
+        XCTAssertTrue(restoring.matches(["shared"]))
     }
 
     // 让临时 MainActor 服务在 XCTest 的 Swift Task 内释放，规避较旧运行时的同步测试析构崩溃（swiftlang/swift#87316）。
@@ -63,9 +150,10 @@ final class CPA8ProviderPatchTests: XCTestCase {
         let removal = try XCTUnwrap(service.makeV8ProviderRemoval(source: registration, id: provider.id))
         XCTAssertTrue(try groups(in: removal, family: "claude").isEmpty)
         let observation = try XCTUnwrap(service.v8CatalogObservation(source: registration, patch: removal))
-        XCTAssertTrue(observation.matches(["glm-fixture", "team/glm-fixture", "other"], beforeWrite: true))
-        XCTAssertFalse(observation.matches(["team/glm-fixture", "other"], beforeWrite: false))
-        XCTAssertTrue(observation.matches(["other"], beforeWrite: false))
+        let expected = observation.expectation(before: ["glm-fixture", "team/glm-fixture", "other"])
+        XCTAssertTrue(expected.hasVisibleDelta)
+        XCTAssertFalse(expected.matches(["team/glm-fixture", "other"]))
+        XCTAssertTrue(expected.matches(["other"]))
 
         let mixed = String(decoding: registration, as: UTF8.self)
             .replacingOccurrences(of: "keys: [{api-key: managed-fixture}]",

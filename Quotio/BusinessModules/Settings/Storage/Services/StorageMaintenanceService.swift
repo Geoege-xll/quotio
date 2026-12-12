@@ -75,6 +75,9 @@ final class StorageMaintenanceService {
             messageKey = "storage.data.cleared"
         } catch {
             if committed { errorKey = "storage.data.clearedRefreshFailed" }
+            else if case CallAnalyticsResetBoundary.Failure.clockMovedBackward = error {
+                errorKey = "storage.data.clockMovedBackward"
+            }
             else if !(error is CancellationError) { errorKey = "storage.data.failed" }
         }
     }

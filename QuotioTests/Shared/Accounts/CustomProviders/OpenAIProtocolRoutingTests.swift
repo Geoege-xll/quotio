@@ -125,7 +125,10 @@ final class OpenAIProtocolRoutingTests: XCTestCase {
             _ = try await CustomProviderService.fetchOfficialOpenAIModels(apiKey: "fixture-redirect", session: session)
             XCTFail("携带密钥的请求不得跟随重定向")
         } catch CustomProviderTestError.serverError(302, _) {
-        } catch CustomProviderTestError.invalidResponse {}
+        } catch CustomProviderTestError.invalidResponse {
+        } catch let error as URLError where error.code == .timedOut {
+            // Foundation 可能在拒绝夹具的重定向后等到资源超时；继续核对外部目的地从未收到请求。
+        }
         XCTAssertEqual(redirected.requestCount, 0)
         XCTAssertEqual(state.requests.map(\.url.absoluteString), Array(repeating: "https://api.openai.com/v1/models", count: 4))
         XCTAssertEqual(state.requests.map(\.method), ["GET", "GET", "GET", "GET"])
@@ -477,7 +480,45 @@ final class OpenAIProtocolRoutingTests: XCTestCase {
         XCTAssertEqual(targets[0]["priority"] as? Int, 99)
     }
 
-    private enum XCTUnwrapError: Error { case missingIsolatedRuntime }
+    /// 可显式指定独立 CPA，也可沿用安装器当前激活的版本。解析链接后固定本轮路径，
+    /// 不回退到某个历史目录，也不从 PATH 里任意挑选同名程序。
+    private func runtimeBinary(override: String?, home: URL) throws -> URL {
+        if let override {
+            guard override.hasPrefix("/") else { throw CocoaError(.fileReadInvalidFileName) }
+            return URL(fileURLWithPath: override).resolvingSymlinksInPath()
+        }
+        return home.appendingPathComponent("Library/Application Support/Quotio/proxy/upstream/current/CLIProxyAPI")
+            .resolvingSymlinksInPath()
+    }
+
+    func testRuntimeUsesActiveInstallationOrExplicitAbsoluteBinary() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let active = try runtimeBinary(override: nil, home: root)
+        XCTAssertTrue(active.path.hasSuffix("/proxy/upstream/current/CLIProxyAPI"))
+        XCTAssertEqual(try runtimeBinary(override: "/opt/cpa/test-binary", home: root).lastPathComponent, "test-binary")
+        XCTAssertThrowsError(try runtimeBinary(override: "CLIProxyAPI", home: root))
+    }
+
+    /// 版本必须来自二进制自身，目录名或软链接名称不是版本证据。探测只用临时 HOME，
+    /// 清空继承环境并拒绝全部网络访问，兼容范围沿用应用的 CPA 版本策略。
+    private func verifyRuntime(_ binary: URL, in directory: URL) throws {
+        let process = Process(), output = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
+        process.arguments = ["-p", "(version 1) (allow default) (deny network*)", binary.path, "-help"]
+        process.currentDirectoryURL = directory
+        process.environment = ["HOME": directory.path, "TMPDIR": directory.path, "PATH": "/usr/bin:/bin"]
+        process.standardOutput = output
+        process.standardError = output
+        try process.run()
+        let help = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        process.waitUntilExit()
+        let prefix = "CLIProxyAPI Version: "
+        let line = try XCTUnwrap(help.split(separator: "\n").first { $0.hasPrefix(prefix) })
+        let version = String(line.dropFirst(prefix.count).prefix { $0 != "," })
+        guard process.terminationStatus == 0, ProxyVersionInfo(version: version, sha256: "").isSupportedMajorVersion
+        else { throw CocoaError(.executableRuntimeMismatch) }
+        print("Isolated CLIProxyAPI \(version)")
+    }
 
     private struct RecoveryFixture: Decodable {
         let before: String
@@ -486,26 +527,28 @@ final class OpenAIProtocolRoutingTests: XCTestCase {
     }
 
     private func runtimeProbe(_ data: Data) throws -> (output: [String: Any], recovery: RecoveryFixture?) {
-        let binary = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/Quotio/proxy/upstream/v8.1.8/CLIProxyAPI")
-        guard FileManager.default.isExecutableFile(atPath: binary.path),
-              FileManager.default.isExecutableFile(atPath: "/usr/bin/sandbox-exec") else {
-            throw XCTUnwrapError.missingIsolatedRuntime
+        let files = FileManager.default, environment = ProcessInfo.processInfo.environment
+        let binary = try runtimeBinary(override: environment["QUOTIO_CPA_TEST_BINARY"], home: files.homeDirectoryForCurrentUser)
+        guard files.isExecutableFile(atPath: binary.path), files.isExecutableFile(atPath: "/usr/bin/sandbox-exec")
+        else {
+            XCTFail("请提供可执行的 QUOTIO_CPA_TEST_BINARY 或安装兼容 CPA，并确认 sandbox-exec 可用")
+            throw CocoaError(.fileNoSuchFile)
         }
         let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Support/CPA/openai_protocol_gateway.py")
-        let scratch = try XCTUnwrap(ProcessInfo.processInfo.environment["QUOTIO_CPA_FIXTURE_ROOT"],
-                                    "必须指定本任务已授权的隔离目录")
-        let path = URL(fileURLWithPath: scratch, isDirectory: true).appendingPathComponent(UUID().uuidString + ".json")
+        // 无论入口是否指定父目录，都只创建和清理本次私有子目录，避免并发测试复用配置和回执。
+        let parent = environment["QUOTIO_CPA_FIXTURE_ROOT"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? files.temporaryDirectory
+        let scratch = parent.appendingPathComponent("quotio-cpa-" + UUID().uuidString, isDirectory: true)
+        try files.createDirectory(at: scratch, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? files.removeItem(at: scratch) }
+        try verifyRuntime(binary, in: scratch)
+        let path = scratch.appendingPathComponent("request.json")
         let receipt = path.appendingPathExtension("recovery")
-        defer {
-            try? FileManager.default.removeItem(at: path)
-            try? FileManager.default.removeItem(at: receipt)
-        }
         try data.write(to: path)
         let process = Process(), pipe = Pipe(), errors = Pipe()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        process.arguments = ["-I", fixture.path, binary.path, path.path, scratch]
+        process.arguments = ["-I", fixture.path, binary.path, path.path, scratch.path]
         process.standardOutput = pipe; process.standardError = errors
         try process.run()
         let output = pipe.fileHandleForReading.readDataToEndOfFile()

@@ -25,11 +25,7 @@ struct MainstreamProviderAPIKeySheet: View {
     @State private var weightEntries = [CustomAPIKeyEntry(apiKey: "")]
     @State private var weightDrafts: [UUID: String] = [:]
     @State private var observedWeights: [UUID: Int] = [:]
-    /// 模型映射仍是本连接表单的草稿，刷新失败和切换节点均不清空用户已有的模型或别名。
-    @State private var models: [ModelMapping] = []
-    @State private var modelRequest: ProviderConnectionTestState.Request?
-    @State private var modelFetchError: String?
-
+    @State private var modelSelection = ProviderModelSelection()
 
     // 测试状态仍归本弹窗，两个弹窗只复用纯值提交规则，避免迟到响应覆盖新输入。
     @State private var connectionTest = ProviderConnectionTestState()
@@ -88,7 +84,8 @@ struct MainstreamProviderAPIKeySheet: View {
                     if availableEndpoints.count > 1 {
                         endpointSection
                     }
-                    modelMappingSection
+                    ProviderModelMappingSection(selection: $modelSelection, type: customType,
+                        baseURL: Binding(get: { effectiveBaseURL }, set: { _ in }), apiKey: $apiKey)
                     testConnectionSection
                     CPAProviderWeightsSection(keys: weightEntries, observed: observedWeights, drafts: $weightDrafts)
                 }
@@ -104,7 +101,6 @@ struct MainstreamProviderAPIKeySheet: View {
         }
         .onDisappear {
             connectionTest.invalidate()
-            modelRequest = nil
         }
         .alert("customProviders.validationError".localized(), isPresented: $showValidationAlert) {
             Button("action.ok".localized(), role: .cancel) {}
@@ -173,7 +169,6 @@ struct MainstreamProviderAPIKeySheet: View {
                 QuotioCapsuleSecureField("输入 API 密钥...", text: $apiKey, systemImage: "key")
                     .onChange(of: apiKey) {
                         connectionTest.invalidate()
-                        modelRequest = nil
                     }
             }
         }
@@ -204,77 +199,9 @@ struct MainstreamProviderAPIKeySheet: View {
             .accessibilityLabel("服务节点")
             .onChange(of: selectedBaseURL) {
                 connectionTest.invalidate()
-                modelRequest = nil
             }
         }
         .quotioInsetCard()
-    }
-
-    /// 账号连接必须携带实际模型映射才能注册到 CPA。目录与手填共用原 ModelMapping，
-    /// 不猜测固定型号，不重建 provider，已有前缀、密钥、别名和高级字段继续沿用原对象。
-    private var modelMappingSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("customProviders.modelMapping".localized()).font(.headline)
-                Spacer()
-                Button {
-                    fetchProviderModels()
-                } label: {
-                    if modelRequest != nil { SmallProgressView() }
-                    else { Label("customProviders.fetchModels".localized(), systemImage: "arrow.clockwise") }
-                }
-                .buttonStyle(.quotioMicroCapsule)
-                .disabled(modelRequest != nil || apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-            Text("customProviders.modelMappingDesc".localized())
-                .font(.caption).foregroundStyle(.secondary)
-            if let modelFetchError {
-                Text(modelFetchError).font(.caption).foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            ForEach($models) { $model in
-                HStack(spacing: 6) {
-                    QuotioCapsuleTextField("customProviders.upstreamModel".localized(), text: $model.name)
-                    QuotioCapsuleTextField("customProviders.localAlias".localized(), text: $model.alias)
-                    Button(role: .destructive) { models.removeAll { $0.id == model.id } } label: {
-                        Image(systemName: "minus.circle")
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("action.delete".localized())
-                }
-            }
-            Button {
-                models.append(ModelMapping(name: "", alias: ""))
-            } label: {
-                Label("customProviders.addMapping".localized(), systemImage: "plus")
-            }
-            .buttonStyle(.quotioMicroCapsule)
-        }
-        .quotioInsetCard()
-    }
-
-    private func fetchProviderModels() {
-        let request = ProviderConnectionTestState.Request(baseURL: effectiveBaseURL, apiKey: apiKey)
-        guard !request.apiKey.isEmpty else { return }
-        modelRequest = request
-        modelFetchError = nil
-        Task {
-            do {
-                let catalog = try await CustomProviderService.fetchProviderModels(
-                    providerType: customType, baseURL: request.baseURL, apiKey: request.apiKey)
-                // 编辑、关闭或重新读取后，旧响应既不能追加模型，也不能释放新请求的加载状态。
-                guard modelRequest == request else { return }
-                modelRequest = nil
-                guard request.matches(baseURL: effectiveBaseURL, apiKey: apiKey), !Task.isCancelled else { return }
-                models = CustomProviderService.mergingProviderModels(models, catalog: catalog)
-                if catalog.isEmpty { modelFetchError = "agents.models.empty".localized() }
-            } catch {
-                guard modelRequest == request else { return }
-                modelRequest = nil
-                guard request.matches(baseURL: effectiveBaseURL, apiKey: apiKey), !Task.isCancelled else { return }
-                modelFetchError = "agents.models.failed".localized() + " " + error.localizedDescription
-            }
-        }
     }
 
     // MARK: - Test Connection Section
@@ -405,7 +332,7 @@ struct MainstreamProviderAPIKeySheet: View {
 
     private func loadProviderData() {
         if let provider {
-            models = provider.models
+            modelSelection.mappings = provider.models
             connectionName = provider.name
             selectedBaseURL = provider.baseURL.isEmpty ? (customType.defaultBaseURL ?? "") : provider.baseURL
             weightEntries = provider.apiKeys.isEmpty ? weightEntries : provider.apiKeys
@@ -433,21 +360,6 @@ struct MainstreamProviderAPIKeySheet: View {
         let effectiveName = trimmedName.isEmpty ? targetProvider.displayName : trimmedName
         let effectiveURL = selectedBaseURL.isEmpty ? (customType.defaultBaseURL ?? "") : selectedBaseURL
 
-        // 新连接不得保存成 CPA 无法注册的空模型组。旧条目只规范化本次可编辑字段，
-        // alias 留空时沿用上游 ID；目录失败仍可明确手填，不以静态型号掩盖失败。
-        let mappings = models.map { model in
-            var value = model
-            value.name = value.name.trimmingCharacters(in: .whitespacesAndNewlines)
-            value.alias = value.alias.trimmingCharacters(in: .whitespacesAndNewlines)
-            if value.alias.isEmpty { value.alias = value.name }
-            return value
-        }
-        guard !mappings.isEmpty, mappings.allSatisfy({ !$0.name.isEmpty }) else {
-            validationError = "customProviders.models.required".localized()
-            showValidationAlert = true
-            return
-        }
-
         let now = Date()
         var updated = provider ?? CustomProvider(
             name: effectiveName,
@@ -458,7 +370,6 @@ struct MainstreamProviderAPIKeySheet: View {
             updatedAt: now
         )
 
-        updated.models = mappings
         updated.name = effectiveName
         updated.baseURL = effectiveURL
         if updated.apiKeys.isEmpty {
@@ -484,6 +395,11 @@ struct MainstreamProviderAPIKeySheet: View {
             return
         }
 
+        guard let updated = modelSelection.applying(to: updated, existing: provider) else {
+            validationError = "customProviders.models.required".localized()
+            showValidationAlert = true
+            return
+        }
         onSave(updated)
         dismiss()
     }

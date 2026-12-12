@@ -1,13 +1,28 @@
 # Scripts
 
-Quotio has two self-contained script entrypoints:
+QuotioPlus has two self-contained build entrypoints.
 
-- `build_and_run.sh`: build Debug, stop any running Quotio process, and launch the fresh app. Optional flags: `--debug`, `--logs`, `--telemetry`, `--verify`.
+- `build_and_run.sh` builds Debug and asks only the previous Debug instance from this checkout to quit. If another copy with the same bundle identifier is running, the script stops and leaves it open. The `--verify` flag checks the executable path of the running build. Other options include `--debug`, `--logs` and `--telemetry`.
 - `build_dmg.sh`: build a Release archive, verify the bundled proxy, and create ZIP and DMG artifacts. Pass `--distribution` to require Developer ID signing, notarization, stapling, and Gatekeeper validation.
 
 `build_and_run.sh` respects the Xcode signing configuration. To sign local Debug builds with an Apple Development certificate, copy `Config/Local.xcconfig.example` to `Config/Local.xcconfig` and set `DEVELOPMENT_TEAM` to your Apple team ID.
 
-For a local release build:
+The one-time `publish_and_replace.sh` command for 1.1.2 is retired. It exits with an error before making changes. See the [release guide](../RELEASE.md) for publishing.
+
+## CPA 协议定向测试
+
+`OpenAIProtocolRoutingTests` 默认从 QuotioPlus 安装目录的 `proxy/upstream/current/CLIProxyAPI` 读取当前可执行文件。测试会核实实际版本，使用私有临时目录、合成凭据和仅允许回环访问的独立 CPA 进程。未安装兼容程序或缺少 `sandbox-exec` 时，真实协议用例会报错。
+
+如需指定其他版本，请将下方路径换为可信的 CPA 8.x 可执行文件绝对路径。也可以通过 `TEST_RUNNER_QUOTIO_CPA_FIXTURE_ROOT` 指定已存在的临时父目录。
+
+```bash
+TEST_RUNNER_QUOTIO_CPA_TEST_BINARY="/absolute/path/to/CLIProxyAPI" \
+  xcodebuild test -scheme QuotioPlus -only-testing:QuotioPlusTests/OpenAIProtocolRoutingTests
+```
+
+## Release builds
+
+To build a local release, run
 
 ```bash
 ./scripts/build_dmg.sh

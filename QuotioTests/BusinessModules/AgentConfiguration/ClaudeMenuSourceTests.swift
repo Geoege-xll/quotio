@@ -18,6 +18,47 @@ final class ClaudeMenuSourceTests: XCTestCase {
             displaySource: .init(platforms: ["antigravity"], account: nil, isAccountPool: true)),
          AvailableModel(id: "unknown", name: "Unknown Model", provider: "openai", isDefault: false)]
     }
+
+    func testScopedPublicationWritesVendorOnlyAndFingerprintsTheSavedRows() async throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("ClaudePublishedMenu-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        var config = configuration()
+        config.claudeWrites = [.connection, .menu]
+        config.claudeModelPicker.mode = .append
+        config.claudePublishCPAMenu = true
+        let models: [AvailableModel] = [
+            .init(id: "oauth", name: "OAuth model", provider: "codex", isDefault: false,
+                  displaySource: .init(platforms: ["Codex OAuth"], account: "work@test.invalid", isAccountPool: false)),
+            .init(id: "official", name: "Official model", provider: "fixture", isDefault: false,
+                  displaySource: .init(platforms: ["OpenAI Official API Key"], account: "test key alias", isAccountPool: false)),
+            .init(id: "shared", name: "Shared model", provider: "fixture", isDefault: false, displayPlatform: "proxy",
+                  displaySource: .init(platforms: ["Codex OAuth", "OpenAI Official API Key", "deepseek"],
+                                       account: nil, isAccountPool: true)),
+            .init(id: "deep", name: "Deep model", provider: "openai", isDefault: false, displayPlatform: "deepseek"),
+            .init(id: "gpt-opaque", name: "OpenAI-like name", provider: "openai", isDefault: false,
+                  displayPlatform: "openai-compatibility"),
+            .init(id: "gpt-no-owner", name: "GPT alias", provider: "openai", isDefault: false)
+        ]
+        let service = AgentConfigurationService(homeDirectory: home)
+        let saved = try await service.generateConfiguration(agent: .claudeCode, config: config, mode: .automatic,
+            storageOption: .jsonOnly, detectionService: AgentDetectionService(), availableModels: models)
+        XCTAssertTrue(saved.success, saved.error ?? "")
+        let file = home.appendingPathComponent(".claude/settings.json")
+        let disk = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        let rows = try XCTUnwrap((disk["modelPicker"] as? [String: Any])?["options"] as? [[String: String]])
+        let desc = try Dictionary(uniqueKeysWithValues: rows.map { row in
+            (try XCTUnwrap(row["model"]), row["description"])
+        })
+        let unknown = "agents.claudeMenu.sourceUnknown".localizedStatic()
+        XCTAssertEqual(desc, ["oauth": "OpenAI", "official": "OpenAI", "shared": "DeepSeek / OpenAI",
+                              "deep": "DeepSeek", "gpt-opaque": unknown, "gpt-no-owner": unknown])
+        let source = try XCTUnwrap(ClaudePublishedMenu.source(in: disk))
+        let fingerprints = try Dictionary(uniqueKeysWithValues: rows.map { row in
+            (try XCTUnwrap(row["model"]), try ClaudePublishedMenu.fingerprint(row))
+        })
+        XCTAssertEqual(ClaudePublishedMenu.records(in: disk, source: source), fingerprints)
+    }
+
     func testAllNewRowsHaveNamesAndSourceInsteadOfDuplicatedIDs() throws {
         let plan = ClaudeConfigurationPlan(configuration: configuration(), availableModels: catalog)
         let rows = plan.configuration.claudeEffectivePickerOptions

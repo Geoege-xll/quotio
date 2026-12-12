@@ -23,6 +23,39 @@ nonisolated struct AvailableModel: Identifiable, Codable, Hashable, Sendable {
     var displaySource: ModelSource? = nil
     /// 后端明确声明的输入窗口；nil 表示未提供，不能用型号拼写猜测容量。
     var contextWindow: Int? = nil
+    var sourceIssue: SourceIssue? = nil
+
+    enum SourceIssue: String, Codable, Hashable, Sendable {
+        case unconfirmed, partial, timedOut
+    }
+
+    /// 只在已查询 CPA 来源时使用。归属字段（owned_by）仍可以展示为目录元数据。
+    @MainActor
+    static func registrationDescription(source: ModelSource?, issue: SourceIssue?, hidingSensitiveInfo: Bool) -> String {
+        var parts = source.map { source in
+            source.platforms.map { platform in
+                let title = sourceTitle(platform)
+                let names = source.accounts?.filter { $0.platform == platform && $0.name != title }
+                    .map { $0.displayName(hidingSensitiveInfo: hidingSensitiveInfo) } ?? []
+                return ([title] + names).joined(separator: " · ")
+            }.joined(separator: " / ")
+        }
+            .map { [$0] } ?? ["agents.claudeMenu.sourceUnknown".localizedStatic()]
+        switch issue {
+        case .partial: parts.append("agents.models.sourcePartial".localizedStatic())
+        case .timedOut: parts.append("agents.models.sourceTimedOut".localizedStatic())
+        case .unconfirmed, nil: break
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private static func sourceTitle(_ platform: String) -> String {
+        switch platform {
+        case "OpenAI Official API Key": return "agents.models.officialOpenAIKey".localizedStatic()
+        case "Codex OAuth": return "Codex OAuth"
+        default: return ProviderDisplayName.normalize(platform)
+        }
+    }
 
     /// 来源与模型目录成组，是一次读取的值投影，不持有账号凭据、客户端、状态或 Task。
     struct ModelSource: Codable, Hashable, Sendable {
@@ -30,6 +63,28 @@ nonisolated struct AvailableModel: Identifiable, Codable, Hashable, Sendable {
         /// 只有完整凭据目录和全部模型查询证明单一来源时才填写，避免把轮询池任选一账号展示。
         let account: String?
         let isAccountPool: Bool
+        /// 只列已确认参与注册的账号。一个模型可出现在多个账号组，旧缓存没有此字段。
+        var accounts: [AccountRegistration]? = nil
+    }
+
+    struct AccountRegistration: Identifiable, Codable, Hashable, Sendable {
+        let id: String
+        let name: String
+        let platform: String
+
+        /// 与账号管理行共用隐私格式化；标签展示变化不影响账号身份或模型 ID。
+        @MainActor
+        func displayName(hidingSensitiveInfo: Bool) -> String {
+            name.masked(if: hidingSensitiveInfo)
+        }
+
+        static func ordered(_ accounts: [Self]) -> [Self] {
+            var seen = Set<String>()
+            return accounts.sorted { left, right in
+                let order = left.name.localizedStandardCompare(right.name)
+                return order == .orderedSame ? left.id < right.id : order == .orderedAscending
+            }.filter { seen.insert($0.id).inserted }
+        }
     }
 
     var displayName: String {

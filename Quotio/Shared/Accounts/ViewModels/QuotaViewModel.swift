@@ -327,7 +327,7 @@ final class QuotaViewModel {
         return vm
     }
 
-    /// 账号与别名变更都使用本次刷新上下文；没有账号回执的调用仍只读。
+    /// 账号与别名变更共用本次刷新上下文，菜单写入另需真实客户端目录和磁盘归属证明。
     @ObservationIgnored private var accountModelRefreshRevision = UUID()
     struct AccountModelCatalogRefresh {
         let source: RefreshContext
@@ -336,6 +336,64 @@ final class QuotaViewModel {
         let refreshVisibleCatalog: Bool
         let revision: UUID
         let clientKeys: [String]
+    }
+
+    enum ProviderCatalogReadPolicy {
+        case waiting
+        case checking(ModelCatalog.ExpectedRegistrationChanges?)
+        case unconfirmed(ModelCatalog.ExpectedRegistrationChanges, revision: UUID)
+    }
+
+    enum ProviderCatalogReader {
+        case dashboard, configuration
+    }
+
+    /// 只保留当前会话的账号写入。在自动刷新结束仍无证据时，后续手动或初次读取也必须查证。
+    @ObservationIgnored private var providerCatalogReadGate: (
+        receipt: AccountModelCatalogRefresh, policy: ProviderCatalogReadPolicy, isFinishingSave: Bool, confirmed: Bool
+    )?
+
+    func providerCatalogReadPolicy(clientKey: String? = nil) -> ProviderCatalogReadPolicy? {
+        guard let gate = providerCatalogReadGate, isCurrentAccountModelSource(gate.receipt) else { return nil }
+        if let clientKey, clientKey != (gate.receipt.clientKeys.first ?? ""), case .checking = gate.policy {
+            return .checking(nil)
+        }
+        return gate.policy
+    }
+
+    func observeProviderCatalog(_ ids: Set<String>, sources: AgentModelSourceCatalog.SourceSnapshot?,
+                                policy: ProviderCatalogReadPolicy?, expecting changes: ModelCatalog.ExpectedRegistrationChanges?,
+                                reader: ProviderCatalogReader)
+        -> ModelCatalog.ExpectedRegistrationChanges.Observation? {
+        guard case .unconfirmed(_, let revision) = policy else { return changes?.observing(ids, sources: sources) }
+        guard let gate = providerCatalogReadGate, gate.receipt.revision == revision,
+              case .unconfirmed(let latest, _) = gate.policy, isCurrentAccountModelSource(gate.receipt) else {
+            // 另一页面可能已完成本次确认。并发读仍可使用本次正向证据，不能复用旧回执中的证明。
+            var currentOnly = changes
+            currentOnly?.priorAccounts.removeAll()
+            return currentOnly?.observing(ids, sources: sources)
+        }
+        // 两个入口共用同一写入的反证；即使本次读取失败，也不能让另一页面继承已失效的写前来源。
+        let observation = latest.observing(ids, sources: sources)
+        let withdrawn = observation.withdrawnPriorModelIDs
+        if !withdrawn.isEmpty {
+            // 同一 MainActor 提交段撤回已发布的暂定条目，并阻止另一入口中更早发出的读取补回旧证据。
+            if modelCatalogSessionID == gate.receipt.source.sessionID {
+                let didWithdraw = modelCatalog.withdrawProviderModels(withdrawn)
+                if reader == .configuration, didWithdraw || modelCatalog.requestID != nil {
+                    modelCatalog.applyFailure()
+                }
+            }
+            if reader == .dashboard { _agentSetupViewModel?.withdrawProviderModels(withdrawn) }
+        }
+        let confirmed = observation.matches && !observation.usedPriorAccounts
+        if confirmed && !gate.isFinishingSave {
+            providerCatalogReadGate = nil
+        } else {
+            providerCatalogReadGate?.policy = .unconfirmed(observation.changes, revision: revision)
+            providerCatalogReadGate?.confirmed = confirmed
+        }
+        return observation
     }
 
     func invalidateModelsAfterCPAAccountChange(source: RefreshContext) -> AccountModelCatalogRefresh? {
@@ -353,23 +411,99 @@ final class QuotaViewModel {
                                           clientKeys: apiKeys)
     }
 
-    /// 账号与别名变更只刷新 CPA 目录和配置页候选，终端配置由用户在配置页点击应用时保存。
-    func refreshModelsAfterCPAAccountChange(_ refresh: AccountModelCatalogRefresh?) async {
-        guard let refresh else { return }
-        func isCurrent() -> Bool {
-            canUseRefreshSource(refresh.source) && apiClient === refresh.client
-                && accountModelRefreshRevision == refresh.revision && apiKeys == refresh.clientKeys
+    /// 账号页保存后，将同一写入事务的观察条件交给当前目录刷新。
+    /// 页面只接收接受回执和最终状态；目录、管理来源和刷新世代继续由主类统一校验。
+    func syncConfiguredProviderModels(removingProviderID: UUID? = nil,
+                                      onAccepted: () -> Void) async throws -> CLIProxyManager.ProviderSyncResult {
+        let source = refreshContext(), client = apiClient, clientKeys = apiKeys
+        var refresh: AccountModelCatalogRefresh?
+        defer {
+            if let refresh, let gate = providerCatalogReadGate, gate.receipt.revision == refresh.revision {
+                if case .unconfirmed = gate.policy, !gate.confirmed, isCurrentAccountModelSource(refresh) {
+                    providerCatalogReadGate?.isFinishingSave = false
+                } else {
+                    providerCatalogReadGate = nil
+                    // 会话或配置版本被替代时，只结束本轮延后的加载提示。
+                    if case .waiting = gate.policy, isCurrentAccountModelSource(refresh),
+                       modelCatalogSessionID == source.sessionID, let request = modelCatalog.requestID {
+                        modelCatalog.fail(requestID: request)
+                    }
+                }
+            }
         }
-        guard isCurrent() else { return }
+        let result = try await proxyManager.syncCustomProvidersToConfig(
+            catalogKey: clientKeys.first, removingProviderID: removingProviderID
+        ) {
+            if apiClient === client, apiKeys == clientKeys,
+               let receipt = invalidateModelsAfterCPAAccountChange(source: source) {
+                refresh = receipt
+                providerCatalogReadGate = (receipt, .waiting, true, false)
+                if receipt.refreshVisibleCatalog { modelCatalog.beginLoading() }
+            }
+            onAccepted()
+        }
+        let changes: ModelCatalog.ExpectedRegistrationChanges?
+        switch result {
+        case .stopped, .noChange, .superseded:
+            return result
+        case .accepted(let expected, _), .observationIncomplete(let expected):
+            changes = expected
+        case .insufficientEvidence:
+            changes = nil
+        }
+        guard let refresh else {
+            if changes != nil { return .superseded }
+            return result
+        }
+        guard providerCatalogReadGate?.receipt.revision == refresh.revision, isCurrentAccountModelSource(refresh),
+              let latest = invalidateModelsAfterCPAAccountChange(source: source) else { return .superseded }
+        // 使用观察结束时的页面与世代，包括观察期间才打开的页面；期间延后的手动请求不抢占本次自动刷新。
+        if case .observationIncomplete(let expected) = result {
+            providerCatalogReadGate?.policy = .unconfirmed(expected, revision: refresh.revision)
+        } else if let changes, !changes.absent.isEmpty {
+            // 管理观察和两个页面分别读取。若页面取得更新的反证，继续保护后续读取。
+            providerCatalogReadGate?.policy = .unconfirmed(changes, revision: refresh.revision)
+        } else {
+            providerCatalogReadGate?.policy = .checking(changes)
+        }
+        if latest.refreshVisibleCatalog { modelCatalog.beginLoading() }
+        await refreshModelsAfterCPAAccountChange(latest, expecting: changes, includesNewlyOpenedCatalog: true)
+        return isCurrentAccountModelRefresh(latest) ? result : .superseded
+    }
+
+    private func isCurrentAccountModelSource(_ refresh: AccountModelCatalogRefresh) -> Bool {
+        canUseRefreshSource(refresh.source) && apiClient === refresh.client && apiKeys == refresh.clientKeys
+    }
+
+    private func isCurrentAccountModelRefresh(_ refresh: AccountModelCatalogRefresh) -> Bool {
+        accountModelRefreshRevision == refresh.revision && isCurrentAccountModelSource(refresh)
+    }
+
+    /// 账号与别名变更刷新 CPA 目录和配置页候选。仅已有逐行归属的菜单参与联动，
+    /// 终端连接、角色映射和未发布的菜单仍由用户在配置页点击应用时保存。
+    func refreshModelsAfterCPAAccountChange(_ refresh: AccountModelCatalogRefresh?,
+                                            expecting changes: ModelCatalog.ExpectedRegistrationChanges? = nil,
+                                            includesNewlyOpenedCatalog: Bool = false) async {
+        guard let refresh, isCurrentAccountModelRefresh(refresh) else { return }
         if let configuration = refresh.configuration {
-            await _agentSetupViewModel?.reloadModelsAfterAccountChange(configuration)
+            // 只将写入观察要求交给使用同一份客户端目录凭据的页面。
+            let matchingChanges = configuration.key == (refresh.clientKeys.first ?? "") ? changes : nil
+            await _agentSetupViewModel?.reloadModelsAfterAccountChange(configuration, expecting: matchingChanges)
         }
-        guard isCurrent() else { return }
-        if refresh.refreshVisibleCatalog { await refreshDashboardModels() }
+        guard isCurrentAccountModelRefresh(refresh) else { return }
+        if refresh.refreshVisibleCatalog || (includesNewlyOpenedCatalog && modelCatalogSessionID == refresh.source.sessionID) {
+            await refreshDashboardModels(expecting: changes)
+        } else if refresh.configuration == nil && refresh.source.proxyRunning {
+            // 目录从未打开时只为已发布菜单读取。不能将这次读取伪装成页面访问或改变其加载状态。
+            await refreshLocalModels(expecting: changes, menuOnly: refresh)
+        }
     }
 
     /// 生命周期扩展通过原宿主失效已存在的配置 VM，不触发懒加载，也不扩大原私有存储权限。
-    func invalidateAgentModelSource() { _agentSetupViewModel?.invalidateCPAModelSource() }
+    func invalidateAgentModelSource() {
+        providerCatalogReadGate = nil
+        _agentSetupViewModel?.invalidateCPAModelSource()
+    }
 
     /// 账号新增／恢复可用的成功入口共用同一桥接，避免只更新账号列表却让菜单来源停在旧账号池。
     /// 原调用链内顺序执行，不新增 Task；目录和最终提交继续校验同一模式、运行会话及管理客户端。
@@ -834,31 +968,82 @@ final class QuotaViewModel {
     /// 单次读取先等待当前代理的客户端凭据，再查询模型；不能依赖稍后才加载的 apiKeys 缓存。
     /// 会话标识与请求令牌分别保护重启和并发刷新，配置页的临时 endpoint/key 不参与仪表盘查询。
     /// 模型目录的 requestID、运行会话与私有状态写入继续集中在主类；展示扩展不接管加载或提交。
-    func refreshDashboardModels() async {
+    func refreshDashboardModels(expecting changes: ModelCatalog.ExpectedRegistrationChanges? = nil) async {
+        await refreshLocalModels(expecting: changes, menuOnly: nil)
+    }
+
+    /// 两个入口共享本机认证、来源观察和会话屏障。菜单仅使用本轮完整目录，
+    /// 不能根据旧缓存、之前的账号证据、未收敛的变更或页面筛选结果删除条目。
+    private func refreshLocalModels(expecting changes: ModelCatalog.ExpectedRegistrationChanges?,
+                                    menuOnly: AccountModelCatalogRefresh?) async {
         let session = proxyManager.runtimeSessionID
         guard proxyManager.proxyStatus.running else {
+            guard menuOnly == nil else { return }
             modelCatalog.reset()
             modelCatalogSessionID = nil
             return
         }
-        if modelCatalogSessionID != session { modelCatalog.reset() }
-        modelCatalogSessionID = session
-        let request = modelCatalog.beginLoading()
+        let request: UUID?
+        if menuOnly == nil {
+            if modelCatalogSessionID != session { modelCatalog.reset() }
+            modelCatalogSessionID = session
+            request = modelCatalog.beginLoading()
+        } else { request = nil }
+        let policy = providerCatalogReadPolicy()
+        if case .waiting = policy { return }
+        let expected: ModelCatalog.ExpectedRegistrationChanges?
+        switch policy {
+        case .checking(let current): expected = current
+        case .unconfirmed(let current, _): expected = current
+        default: expected = changes
+        }
         let source = refreshContext()
         let client = apiClient
         let endpoint = ModelCatalogClient.modelsURL(baseURL: proxyManager.baseURL + "/v1")
         do {
             guard let client, let endpoint else { throw ModelCatalogError.proxyUnavailable }
-            let entries = try await client.fetchCurrentLocalModelCatalog { @MainActor [weak self] in
+            let providers = configuredQuotaProviders
+            // 在主线程上同步复核并提交结果，避免最后一次检查和写入之间再次让出主线程。
+            let isCurrent: @MainActor @Sendable () -> Bool = { [weak self] in
                 guard let self else { return false }
-                return self.apiClient === client && self.canUseRefreshSource(source)
+                return !Task.isCancelled && self.apiClient === client && self.canUseRefreshSource(source)
+                    && (menuOnly.map { self.isCurrentAccountModelRefresh($0) } ?? (self.modelCatalog.requestID == request))
                     && self.proxyManager.isCurrentLocalCatalog(endpoint, session: session)
                     && client.isBound(to: ManagementAPIClient.managementURL(for: self.proxyManager.baseURL))
             }
-            guard canUseRefreshSource(source), apiClient === client else { return }
-            modelCatalog.complete(entries: entries, fetchedAt: Date(), requestID: request)
+            guard isCurrent() else { return }
+            let setup = agentSetupViewModel
+            let menu = await setup.beginPublishedMenuRefresh(baseURL: proxyManager.baseURL)
+            defer { if let menu { setup.endPublishedMenuRefresh(menu) } }
+            guard request != nil || menu != nil else { return }
+            let snapshot = try await client.fetchLocalModelSnapshot(menuKey: menu?.clientKey) { await isCurrent() }
+            let catalog = snapshot.entries
+            guard isCurrent() else { return }
+            let sources = catalog.isEmpty ? nil : try await AgentModelSourceCatalog.readSources(
+                client: client, configuredProviders: providers)
+            guard isCurrent() else { return }
+            // 查证同一目录中的启用来源后，再判断各待移除项是否已收敛。
+            let observation = observeProviderCatalog(Set(catalog.map(\.id)), sources: sources,
+                policy: policy, expecting: expected, reader: .dashboard)
+            if observation?.matches == false {
+                if let request { modelCatalog.fail(requestID: request) }
+                return
+            }
+            let entries = sources.map {
+                AgentModelCatalogService.registeredLocalCatalog(catalog, sources: $0,
+                    usedPriorAccounts: observation?.usedPriorAccounts == true)
+            } ?? catalog
+            if let request {
+                modelCatalog.complete(entries: entries, fetchedAt: Date(), requestID: request,
+                                      priorProviderModelIDs: observation?.priorModelIDs ?? [])
+            }
+            // 缺少保存回执时只展示目录，等待下一轮可核对的读取。菜单失败不回退已确认的页面状态。
+            if case .checking(nil) = policy { return }
+            if let menu, snapshot.canUpdateMenu, observation?.usedPriorAccounts != true {
+                await setup.updatePublishedMenu(menu, entries: entries)
+            }
         } catch {
-            guard canUseRefreshSource(source), apiClient === client else { return }
+            guard let request, canUseRefreshSource(source), apiClient === client else { return }
             modelCatalog.fail(requestID: request)
         }
     }

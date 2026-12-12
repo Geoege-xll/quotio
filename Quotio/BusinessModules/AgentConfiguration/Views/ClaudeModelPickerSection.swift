@@ -100,31 +100,40 @@ struct ClaudeModelPanelPreview: View {
     @State private var isExpanded = false
     @State private var showsCompletion = false
     @FocusState private var disclosureFocused: Bool
-    /// 面板只消费共享计划的解析结果，不修改原草稿；JSON 和 Shell 生成也使用同一规则。
-    private var resolvedConfiguration: AgentConfiguration {
-        plan.configuration
-    }
-    private var plan: ClaudeConfigurationPlan {
-        configurationPlan ?? ClaudeConfigurationPlan(configuration: configuration, availableModels: availableModels)
+    struct PreviewRow: Identifiable {
+        let id: ModelSlot?
+        let title: String
+        let description: String
     }
 
-    private var previewItemCount: Int {
-        let configuration = resolvedConfiguration
-        if showsCompletion {
-            return ModelSlot.allCases.count
+    /// 预览只投影当前卡槽。磁盘菜单的模式与追加项仍属于配置写入契约。
+    func previewRows(showsCompletion: Bool) -> [PreviewRow] {
+        let plan = configurationPlan ?? ClaudeConfigurationPlan(configuration: configuration, availableModels: availableModels)
+        let presentation = plan.rolePresentation
+        func description(for selector: String) -> String {
+            presentation.description(for: selector) ?? "agents.claude.fable.nativeDefault".localized()
         }
-        var count = 1 // Default 默认模型
-        if configuration.claudeModelPicker.mode == .native || configuration.claudeModelPicker.mode == .append {
-            count += ModelSlot.allCases.count
+        let roles = ModelSlot.allCases.map { slot in
+            PreviewRow(id: slot, title: showsCompletion ? "/model " + slot.rawValue : plan.displayName(for: slot),
+                       description: description(for: slot.rawValue))
         }
-        if configuration.claudeModelPicker.mode == .curated || configuration.claudeModelPicker.mode == .append {
-            count += configuration.claudeEffectivePickerOptions.count
+        if showsCompletion { return roles }
+        let selector = plan.configuration.claudeDefaultModelSelector
+        let defaultDescription: String
+        if let model = presentation.description(for: selector), !plan.configuration.claudeDefaultUses1MContext {
+            // CLI 启动时可以为未识别的型号补上下文声明，即使用户未打开 /model。
+            // 显示已配置的映射，并把未声明的上下文交给原生 CLI，不预填后缀或改写选择器。
+            let context = "agents.claudeMenu.context".localized()
+            let followsCLI = "agents.claude.scoped.contextCLI".localized()
+            defaultDescription = "\(model) · \(context) · \(followsCLI)"
+        } else {
+            defaultDescription = description(for: selector)
         }
-        return count
+        return [PreviewRow(id: nil, title: "Default", description: defaultDescription)] + roles
     }
 
     var body: some View {
-        let configuration = resolvedConfiguration
+        let rows = previewRows(showsCompletion: showsCompletion)
         VStack(alignment: .leading, spacing: 10) {
             // 可折叠控制头部
             Button {
@@ -141,7 +150,7 @@ struct ClaudeModelPanelPreview: View {
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.primary)
 
-                    Text("\(previewItemCount)")
+                    Text("\(rows.count)")
                         .font(.system(size: 10, weight: .bold))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
@@ -182,27 +191,13 @@ struct ClaudeModelPanelPreview: View {
 
                 ScrollView(.vertical, showsIndicators: true) {
                     VStack(alignment: .leading, spacing: 8) {
-                        if showsCompletion {
-                            ForEach(ModelSlot.allCases) { slot in
-                                previewRow("/model " + slot.rawValue, description: roleDescription(slot))
-                            }
-                        } else {
-                            // Default 预览只显示有效目标；不复制 CLI 自己的 recommended/来源说明长句。
-                            // 这是预览排版，不伪造一个能够修改 CLI 内置 Default 描述的配置字段。
-                            previewRow("Default", description: ClaudeModelPresentation.platformModel(configuration.claudeDefaultRequestModel,
-                                availableModels: availableModels, hints: configuration.claudeModelPlatformHints))
-                                .accessibilityElement(children: .combine)
-                                .accessibilityIdentifier("agentConfiguration.claudeModelPreview.default")
-                            if configuration.claudeModelPicker.mode == .native || configuration.claudeModelPicker.mode == .append {
-                                ForEach(ModelSlot.allCases) { slot in
-                                    previewRow(plan.displayName(for: slot), description: roleDescription(slot))
-                                }
-                            }
-                            if configuration.claudeModelPicker.mode == .curated || configuration.claudeModelPicker.mode == .append {
-                                ForEach(configuration.claudeEffectivePickerOptions) { option in
-                                    previewRow(configuration.claudePickerLabel(for: option),
-                                               description: configuration.claudePickerDescription(for: option))
-                                }
+                        ForEach(rows) { row in
+                            if row.id == nil {
+                                previewRow(row.title, description: row.description)
+                                    .accessibilityElement(children: .combine)
+                                    .accessibilityIdentifier("agentConfiguration.claudeModelPreview.default")
+                            } else {
+                                previewRow(row.title, description: row.description)
                             }
                         }
                     }
@@ -216,14 +211,6 @@ struct ClaudeModelPanelPreview: View {
                     .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
-    }
-
-    private func roleDescription(_ slot: ModelSlot) -> String {
-        let configuration = resolvedConfiguration
-        if slot == .fable && !configuration.configuredClaudeSlots.contains(slot) {
-            return "agents.claude.fable.nativeDefault".localized()
-        }
-        return configuration.claudeModelDescription(for: slot, availableModels: availableModels)
     }
 
     /// 名称和说明使用两列，同 CLI 的“角色｜平台/模型”与“模型｜平台/账号”规则一致。

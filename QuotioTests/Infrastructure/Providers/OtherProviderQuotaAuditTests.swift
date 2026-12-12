@@ -34,6 +34,14 @@ final class OtherProviderQuotaAuditTests: XCTestCase {
         XCTAssertEqual(quota.models.first?.percentage, 80)
     }
 
+    func testGrokLargeCapDoesNotRequireIntegerConversion() throws {
+        let quota = try XCTUnwrap(GrokQuotaMapper.mapBillingResponses(
+            weekly: nil, monthly: data(#"{"on_demand_cap":"1e90"}"#), plan: nil))
+        let extra = try XCTUnwrap(quota.models.first { $0.name == "grok-extra-usage" })
+        guard case .status(let text) = extra.presentation else { return XCTFail("缺少上限说明") }
+        XCTAssertTrue(text.contains(String(1e90)))
+    }
+
     func testGrokMalformedNumericValuesDoNotBecomeQuota() throws {
         XCTAssertNil(GrokQuotaMapper.mapBilling(data(#"{"credit_usage_percent":true}"#), plan: nil))
         XCTAssertNil(GrokQuotaMapper.mapBilling(data(#"{"credit_usage_percent":"NaN"}"#), plan: nil))

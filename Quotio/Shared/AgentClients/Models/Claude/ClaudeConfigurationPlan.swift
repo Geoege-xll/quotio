@@ -208,6 +208,10 @@ nonisolated struct ClaudeConfigurationPlan: Sendable {
         roleDisplayNames[slot] ?? configuration.claudeDisplayName(for: slot)
     }
 
+    var rolePresentation: ClaudeModelPresentation.RoleProjection {
+        configuration.claudeRolePresentation(availableModels: catalog)
+    }
+
     /// 已存在的完整 ID（包括合法 prefix/model）始终优先；只迁移已知旧网关命名且后半段精确存在的 ID。
     /// 三种命名来自现有 Magpie 导入契约，不是静态型号清单。未知前缀、缺失型号、空／失败目录都不猜测。
     /// [1m] 是 Claude 的上下文声明，匹配时分离，输出时保留；原生角色继续交给 CLI 解析。
@@ -348,21 +352,21 @@ nonisolated struct ClaudeConfigurationPlan: Sendable {
             }
         }
 
+        let presentation = rolePresentation
         var retained: [ClaudeModelPickerOption] = []
         for var option in configuration.claudeModelPicker.options {
             // 追加模型的自动上下文声明采用同一精确目录证据；角色继续继承各槽的存量设置。
             if ClaudeModelReference(option.selector).isLiteral {
                 option.model = ClaudeModelReference(option.selector).applyingCatalogContext(catalog).selector
             }
-            guard let request = confirmedRequest(option.selector) else {
+            guard confirmedRequest(option.selector) != nil else {
                 Self.addUnique(option.model, to: &removedModels); continue
             }
-            if ModelSlot(rawValue: AgentConfiguration.normalizedClaudeModelID(option.selector).base) != nil {
+            if ClaudeModelReference(option.selector).role != nil {
                 // 固定角色的右侧必须取当前已确认映射，不能沿用旧菜单说明。
                 // 否则换了 Opus／Sonnet 目标后，会出现“菜单写 Gemini、CLI 实际选 GPT”的错配。
                 // 角色保留标题、选择器和未知字段；追加模型随后使用当前已确认的来源元数据。
-                option.description = ClaudeModelPresentation.platformModel(request, availableModels: catalog,
-                    hints: configuration.claudeModelPlatformHints)
+                option.description = presentation.description(for: option.selector) ?? ""
             } else {
                 // 新行与历史普通行都经过同一展示规则，防止下一次同步退回左右重复的 ID。
                 option = ClaudeModelPresentation.catalogOption(option, models: catalog)
@@ -375,7 +379,7 @@ nonisolated struct ClaudeConfigurationPlan: Sendable {
         for role in configuration.configuredClaudeSlots where confirmedRequest(role.rawValue) != nil {
             if !retained.contains(where: { $0.selector == role.rawValue }) {
                 rows.append(.init(model: role.rawValue, label: displayName(for: role),
-                    description: configuration.claudeModelDescription(for: role, availableModels: catalog)))
+                    description: presentation.description(for: role.rawValue) ?? ""))
             }
         }
         rows += retained

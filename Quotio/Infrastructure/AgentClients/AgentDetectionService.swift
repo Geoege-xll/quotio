@@ -4,11 +4,65 @@
 //
 
 import Foundation
+import Darwin
+
+/// 只供安装探测使用。版本命令可能由包管理器包装，需要限制运行时间和输出，
+/// 也不能在检测 actor 或 Swift 并发执行器上同步等待外部程序。
+nonisolated enum AgentDetectionProbe {
+    static func version(binaryPath: String) async -> String? {
+        // 部分 CLI 把版本写到标准错误，保留原先取首行的规则，但不能把失败信息显示成版本。
+        let output = await run(binaryPath, arguments: ["--version"], includeStandardError: true)
+        guard let value = output?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
+        return value.components(separatedBy: .newlines).first
+    }
+
+    static func run(_ path: String, arguments: [String], environment: [String: String]? = nil,
+                    includeStandardError: Bool = false) async -> String? {
+        guard !Task.isCancelled else { return nil }
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                let process = Process()
+                let pipe = Pipe()
+                process.executableURL = URL(fileURLWithPath: path)
+                process.arguments = arguments
+                if let environment { process.environment = environment }
+                process.standardInput = FileHandle.nullDevice
+                process.standardOutput = pipe
+                if includeStandardError { process.standardError = pipe }
+                else { process.standardError = FileHandle.nullDevice }
+
+                // 退出通知与管道 EOF 分开处理。即使包装器的后代继承了写端，也无需等待其退出。
+                let exited = DispatchSemaphore(value: 0)
+                process.terminationHandler = { _ in exited.signal() }
+                do { try process.run() } catch {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                guard exited.wait(timeout: .now() + 3) == .success else {
+                    // 包括异常输出塞满管道的情形。只结束本次探测，绝不按名称结束已有客户端。
+                    if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let reader = pipe.fileHandleForReading
+                // 多读一个字节用于拒绝被截断的输出，沿用 Pi 原来的 1 KiB 上限。
+                guard process.terminationStatus == 0,
+                      fcntl(reader.fileDescriptor, F_SETFL, O_NONBLOCK) != -1,
+                      let data = try? reader.read(upToCount: 1025), data.count <= 1024 else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                continuation.resume(returning: String(data: data, encoding: .utf8))
+            }
+        }
+    }
+}
 
 actor AgentDetectionService {
     private var cachedStatuses: [AgentStatus]?
-    private var cacheTimestamp: Date?
-    private let cacheValidity: TimeInterval = 60
+    /// 缓存只在本进程有效，使用连续时钟，系统时间回拨不会延长有效期。
+    private var cacheTimestamp: ContinuousClock.Instant?
+    private var activeScanID: UUID?
     /// 配置探测与生成服务共用位置契约，隧道／反代地址不能被 localhost 文本搜索漏掉。
     /// 仅注入只读位置；缓存和检测任务仍由原 actor 持有。
     private let claudeLocation: ClaudeConfigurationLocation
@@ -47,13 +101,15 @@ actor AgentDetectionService {
     ]
     
     func detectAllAgents(forceRefresh: Bool = false) async -> [AgentStatus] {
-        if !forceRefresh,
-           let cached = cachedStatuses,
+        if forceRefresh { invalidateCache() }
+        if let cached = cachedStatuses,
            let timestamp = cacheTimestamp,
-           Date().timeIntervalSince(timestamp) < cacheValidity {
+           timestamp.duration(to: .now) < .seconds(60) {
             return cached
         }
-        
+
+        let scanID = UUID()
+        activeScanID = scanID
         let results = await withTaskGroup(of: AgentStatus.self) { group in
             for agent in CLIAgent.allCases {
                 group.addTask {
@@ -68,12 +124,19 @@ actor AgentDetectionService {
             return statuses.sorted { $0.agent.displayName < $1.agent.displayName }
         }
         
-        cachedStatuses = results
-        cacheTimestamp = Date()
+        // 探测期间 actor 可以重入。强制刷新或清除缓存后，旧扫描不得将旧安装状态写回缓存。
+        if activeScanID == scanID {
+            activeScanID = nil
+            if !Task.isCancelled {
+                cachedStatuses = results
+                cacheTimestamp = .now
+            }
+        }
         return results
     }
     
     func invalidateCache() {
+        activeScanID = nil
         cachedStatuses = nil
         cacheTimestamp = nil
     }
@@ -98,8 +161,9 @@ actor AgentDetectionService {
                 installMethod: installMethod
             )
         }
-        let (installed, binaryPath) = await findBinary(names: agent.binaryNames)
-        let version = installed ? await getVersion(binaryPath: binaryPath!) : nil
+        let binaryPath = await findBinary(names: agent.binaryNames)
+        let installed = binaryPath != nil
+        let version: String? = if let binaryPath { await AgentDetectionProbe.version(binaryPath: binaryPath) } else { nil }
         let configured = installed ? await checkConfiguration(agent: agent) : false
         let installMethod = AgentInstallMethod.detect(for: agent, binaryPath: binaryPath)
 
@@ -115,14 +179,14 @@ actor AgentDetectionService {
     }
     
     /// Find binary using 'which' command + fallback to common paths
-    private func findBinary(names: [String]) async -> (found: Bool, path: String?) {
+    private func findBinary(names: [String]) async -> String? {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         
         for name in names {
             // 1. Try which command first (works if PATH is set correctly)
             // Note: May not work in GUI apps due to limited PATH inheritance
             if let path = await whichCommand(name) {
-                return (true, path)
+                return path
             }
             
             // 2. Check static common paths
@@ -131,18 +195,18 @@ actor AgentDetectionService {
                 let expandedBase = basePath.replacingOccurrences(of: "~", with: home)
                 let fullPath = "\(expandedBase)/\(name)"
                 if FileManager.default.isExecutableFile(atPath: fullPath) {
-                    return (true, fullPath)
+                    return fullPath
                 }
             }
             
             // 3. Check version manager paths (nvm, fnm - versioned directories)
             for path in getVersionManagerPaths(name: name, home: home) {
                 if FileManager.default.isExecutableFile(atPath: path) {
-                    return (true, path)
+                    return path
                 }
             }
         }
-        return (false, nil)
+        return nil
     }
     
     /// Get paths from version managers that use versioned subdirectories
@@ -184,62 +248,11 @@ actor AgentDetectionService {
     }
     
     private func whichCommand(_ name: String) async -> String? {
-        await withCheckedContinuation { continuation in
-            let process = Process()
-            let pipe = Pipe()
-            
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/which")
-            process.arguments = [name]
-            process.standardOutput = pipe
-            process.standardError = FileHandle.nullDevice
-            
-            do {
-                try process.run()
-                process.waitUntilExit()
-                
-                if process.terminationStatus == 0 {
-                    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                    if let path = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                       !path.isEmpty {
-                        continuation.resume(returning: path)
-                        return
-                    }
-                }
-            } catch {
-            }
-            continuation.resume(returning: nil)
-        }
+        let output = await AgentDetectionProbe.run("/usr/bin/which", arguments: [name])
+        guard let path = output?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty else { return nil }
+        return path
     }
-    
-    private func getVersion(binaryPath: String) async -> String? {
-        await withCheckedContinuation { continuation in
-            let process = Process()
-            let pipe = Pipe()
-            
-            process.executableURL = URL(fileURLWithPath: binaryPath)
-            process.arguments = ["--version"]
-            process.standardOutput = pipe
-            process.standardError = pipe
-            
-            do {
-                try process.run()
-                process.waitUntilExit()
-                
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                if let output = String(data: data, encoding: .utf8) {
-                    let version = output
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                        .components(separatedBy: .newlines)
-                        .first ?? output
-                    continuation.resume(returning: version)
-                    return
-                }
-            } catch {
-            }
-            continuation.resume(returning: nil)
-        }
-    }
-    
+
     private func checkConfiguration(agent: CLIAgent) async -> Bool {
         switch agent.configType {
         case .file, .both:

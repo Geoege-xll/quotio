@@ -306,7 +306,6 @@ struct QuotioCircularMenu<Content: View>: View {
 final class TooltipWindow: NSWindow {
     static let shared = TooltipWindow()
     private weak var activeView: NSView?
-    private weak var activeHostWindow: NSWindow?
     private var localEventMonitor: Any?
     private var globalEventMonitor: Any?
     private var notificationObservers: [NSObjectProtocol] = []
@@ -361,7 +360,6 @@ final class TooltipWindow: NSWindow {
 
         cleanupMonitors()
         activeView = view
-        activeHostWindow = hostWindow
 
         label.stringValue = text
         label.sizeToFit()
@@ -433,47 +431,23 @@ final class TooltipWindow: NSWindow {
             }
         }
 
-        // Fail-safe 3: Window and App lifecycle notifications
-        let center = NotificationCenter.default
-        notificationObservers.append(
-            center.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
-                self?.hide()
+        // 统一要求通知在主队列交付，再同步进入主 actor。异步转发会让旧窗口的通知
+        // 有机会在下一个视图已显示新气泡后才执行，错误地关闭新气泡。
+        func dismissOn(_ name: Notification.Name, object: AnyObject? = nil) {
+            let token = NotificationCenter.default.addObserver(forName: name, object: object, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.hide() }
             }
-        )
-        notificationObservers.append(
-            center.addObserver(forName: NSWindow.didResignKeyNotification, object: hostWindow, queue: .main) { [weak self] _ in
-                self?.hide()
-            }
-        )
-        notificationObservers.append(
-            center.addObserver(forName: NSWindow.willMiniaturizeNotification, object: hostWindow, queue: .main) { [weak self] _ in
-                self?.hide()
-            }
-        )
-        notificationObservers.append(
-            center.addObserver(forName: NSWindow.willCloseNotification, object: hostWindow, queue: .main) { [weak self] _ in
-                self?.hide()
-            }
-        )
-        notificationObservers.append(
-            center.addObserver(forName: NSWindow.didMoveNotification, object: hostWindow, queue: .main) { [weak self] _ in
-                self?.hide()
-            }
-        )
-        notificationObservers.append(
-            center.addObserver(forName: NSWindow.didResizeNotification, object: hostWindow, queue: .main) { [weak self] _ in
-                self?.hide()
-            }
-        )
+            notificationObservers.append(token)
+        }
 
-        // Fail-safe 4: ScrollView scrolling detection
+        dismissOn(NSApplication.didResignActiveNotification)
+        for name in [NSWindow.didResignKeyNotification, NSWindow.willMiniaturizeNotification,
+                     NSWindow.willCloseNotification, NSWindow.didMoveNotification, NSWindow.didResizeNotification] {
+            dismissOn(name, object: hostWindow)
+        }
         if let clipView = view.enclosingScrollView?.contentView {
             clipView.postsBoundsChangedNotifications = true
-            notificationObservers.append(
-                center.addObserver(forName: NSView.boundsDidChangeNotification, object: clipView, queue: .main) { [weak self] _ in
-                    self?.hide()
-                }
-            )
+            dismissOn(NSView.boundsDidChangeNotification, object: clipView)
         }
     }
 
@@ -483,7 +457,6 @@ final class TooltipWindow: NSWindow {
         }
         cleanupMonitors()
         activeView = nil
-        activeHostWindow = nil
         orderOut(nil)
     }
 

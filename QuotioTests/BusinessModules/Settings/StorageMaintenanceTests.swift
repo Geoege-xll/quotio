@@ -112,6 +112,41 @@ final class StorageMaintenanceTests: XCTestCase {
     }
 
     /// 后续模块失败必须恢复已删调用、指纹、时间与代次，而非只恢复发起这个错误的模块。
+    func testBackwardClockPreservesAllSelectedModulesAndExplainsRetry() async throws {
+        let url = try location()
+        let database = try seededDatabase(url)
+        let initial = StorageMaintenanceStore(databaseURL: url, callResetClock: { Date(timeIntervalSince1970: 200) })
+        _ = try await initial.clearStatistics([.callAnalytics])
+        try database.execute("INSERT INTO call_daily VALUES(2)")
+        try database.execute("INSERT INTO call_scan_checkpoint VALUES(2)")
+        let earlier = StorageMaintenanceStore(databaseURL: url, callResetClock: { Date(timeIntervalSince1970: 150) })
+        var resumes = 0
+        let service = StorageMaintenanceService(store: earlier, prepare: {}, invalidate: { _ in
+            XCTFail("时钟回拨时不能发布未提交的空快照")
+        }, resume: { resumes += 1 }, clearCaches: {})
+        await service.inspect()
+        await service.clearStatistics(Set(AnalyticsStorageModule.allCases))
+        XCTAssertEqual(resumes, 1)
+        XCTAssertFalse(service.isBusy)
+        XCTAssertEqual(service.errorKey, "storage.data.clockMovedBackward")
+        XCTAssertNil(service.lastClearResult)
+        XCTAssertNil(service.messageKey)
+        // 仪表盘概况同时包含一条 CPA 事件和一个旧版本历史桶。
+        XCTAssertEqual(service.snapshot?.recordCounts[.dashboard], 2)
+        for table in ["cpa_events", "cpa_historical_buckets", "call_daily", "call_scan_checkpoint", "client_usage_checkpoints"] {
+            XCTAssertEqual(try database.scalarInt("SELECT COUNT(*) FROM \(table)"), 1)
+        }
+        XCTAssertEqual(try database.scalarInt("SELECT generation FROM call_analytics_reset"), 1)
+        XCTAssertEqual(try database.scalarInt("SELECT CAST(cleared_at AS INTEGER) FROM call_analytics_reset"), 200)
+
+        // 其他模块仍能单独清理；校时后原入口可以重试，代次只推进一次。
+        _ = try await earlier.clearStatistics([.dashboard])
+        XCTAssertEqual(try database.scalarInt("SELECT COUNT(*) FROM cpa_events"), 0)
+        _ = try await initial.clearStatistics([.callAnalytics])
+        XCTAssertEqual(try database.scalarInt("SELECT generation FROM call_analytics_reset"), 2)
+        XCTAssertEqual(try database.scalarInt("SELECT COUNT(*) FROM call_daily"), 0)
+    }
+
     func testLaterModuleFailureRollsBackCallResetAndCheckpoints() async throws {
         let url = try location()
         let database = try seededDatabase(url)

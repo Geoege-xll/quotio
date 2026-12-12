@@ -2,6 +2,17 @@ import XCTest
 @testable import QuotioPlus
 
 final class GLMQuotaFetcherTests: XCTestCase {
+    func testOversizedSearchCountDoesNotDiscardValidWindows() throws {
+        let data = Data("""
+        {"limits":[{"type":"TIME_LIMIT","currentValue":1,"usage":1e90},
+                   {"type":"TIME_LIMIT","currentValue":3,"usage":10}]}
+        """.utf8)
+        let quota = GLMQuotaFetcher.mapQuotaData(try JSONDecoder().decode(GLMQuotaData.self, from: data), planName: nil)
+        XCTAssertEqual(quota.models.count, 1)
+        XCTAssertEqual(quota.models.first?.used, 3)
+        XCTAssertEqual(quota.models.first?.limit, 10)
+    }
+
     func testMapQuotaDataAcceptsCreditLimitWindows() {
         let quota = GLMQuotaFetcher.mapQuotaData(
             GLMQuotaData(limits: [

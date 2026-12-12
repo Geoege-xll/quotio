@@ -20,7 +20,7 @@ final class CLIProxyManager {
         get { UserDefaults.standard.bool(forKey: "allowNetworkAccess") }
         set {
             guard newValue != UserDefaults.standard.bool(forKey: "allowNetworkAccess") else { return }
-            ensureConfigExists()
+            do { try prepareConfiguration() } catch { return }
             configWriteFailed = false
             // 先确认客户端密钥及监听地址都已落盘，再更新偏好与界面；失败时不能让开关显示
             // “仅本机”而旧进程仍监听所有网卡，也不能在缺少密钥时开放局域网监听。
@@ -218,13 +218,8 @@ final class CLIProxyManager {
     }
     
     init() {
-        guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
-            fatalError("Application Support directory not found")
-        }
-        let quotioDir = appSupport.appendingPathComponent("Quotio")
+        let quotioDir = ProxyStorageManager.quotioDirectory()
         let homeDir = FileManager.default.homeDirectoryForCurrentUser
-        
-        try? FileManager.default.createDirectory(at: quotioDir, withIntermediateDirectories: true)
         
         self.binaryPath = quotioDir.appendingPathComponent("CLIProxyAPI").path
         self.configPath = quotioDir.appendingPathComponent("config.yaml").path
@@ -247,9 +242,8 @@ final class CLIProxyManager {
             self.proxyStatus.port = UInt16(savedPort)
         }
 
-        try? FileManager.default.createDirectory(atPath: authDir, withIntermediateDirectories: true)
-
-        ensureConfigExists()
+        // 初始化时保留原有的首次配置行为。运行目录暂时不可用时仍允许进入设置并重试。
+        do { try prepareConfiguration() } catch { return }
     }
 
     #if DEBUG
@@ -470,9 +464,32 @@ final class CLIProxyManager {
         restartProxyIfRunning()
     }
 
-    private func ensureConfigExists() {
-        guard !FileManager.default.fileExists(atPath: configPath) else { return }
+    /// 创建失败必须在启动子进程、切换监听范围之前暴露。每次显式重试都重新检查，
+    /// 不依赖初始化时的结果，也不因旧文件不可读而用默认配置覆盖它。
+    func prepareConfiguration() throws {
+        let manager = FileManager.default
+        let config = URL(fileURLWithPath: configPath)
+        do {
+            for directory in [config.deletingLastPathComponent(), URL(fileURLWithPath: authDir)] {
+                try manager.createDirectory(at: directory, withIntermediateDirectories: true,
+                                            attributes: [.posixPermissions: 0o700])
+            }
+            if !manager.fileExists(atPath: configPath) {
+                try createDefaultConfiguration(at: config)
+            }
+            var isDirectory: ObjCBool = false
+            guard manager.fileExists(atPath: configPath, isDirectory: &isDirectory), !isDirectory.boolValue,
+                  manager.isReadableFile(atPath: configPath), manager.isWritableFile(atPath: configPath) else {
+                throw ProxyError.storageUnavailable
+            }
+        } catch {
+            lastError = ProxyError.storageUnavailable.localizedDescription
+            throw ProxyError.storageUnavailable
+        }
+        if lastError == ProxyError.storageUnavailable.localizedDescription { lastError = nil }
+    }
 
+    private func createDefaultConfiguration(at config: URL) throws {
         let defaultConfig = """
         config-version: 8
         server:
@@ -501,26 +518,26 @@ final class CLIProxyManager {
             max-retry-interval: 30
         """
 
-        try? defaultConfig.write(toFile: configPath, atomically: true, encoding: .utf8)
+        // 临时文件先收紧权限再写入密钥。目标同时被其他实例创建时，移动失败也不会覆盖它。
+        let file = config.appendingPathExtension(UUID().uuidString)
+        try Data().write(to: file, options: .withoutOverwriting)
+        defer { try? FileManager.default.removeItem(at: file) }
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        try Data(defaultConfig.utf8).write(to: file)
+        try FileManager.default.moveItem(at: file, to: config)
     }
     
-    private func syncSecretKeyInConfig() {
-        if hasV8Section("management") {
-            updateV8Config(path: ["management", "secret-key"], value: managementKey)
-            return
-        }
-        guard FileManager.default.fileExists(atPath: configPath),
-              var content = try? String(contentsOfFile: configPath, encoding: .utf8) else { return }
-        
-        if let range = content.range(of: #"secret-key:\s*\".*\""#, options: .regularExpression) {
-            content.replaceSubrange(range, with: "secret-key: \"\(managementKey)\"")
-            try? content.write(toFile: configPath, atomically: true, encoding: .utf8)
-        } else if let range = content.range(of: #"secret-key:\s*[^\n]+"#, options: .regularExpression) {
-            content.replaceSubrange(range, with: "secret-key: \"\(managementKey)\"")
-            try? content.write(toFile: configPath, atomically: true, encoding: .utf8)
+    private func syncSecretKeyInConfig() throws {
+        do {
+            let text = try String(contentsOfFile: configPath, encoding: .utf8)
+            let updated = try CPAConfigLayout.updatingManagementKey(text, value: managementKey)
+            if updated != text { try updated.write(toFile: configPath, atomically: true, encoding: .utf8) }
+        } catch {
+            // 旧配置也必须确认已写入再启动。解析异常可能携带原始 YAML，不能直接记录或回显。
+            throw ProxyError.managementConfigFailed
         }
     }
-    
+
     /// Regenerates the management key with staged persistence and rollback on failure.
     /// - Throws: `ProxyError` if proxy restart fails
     func regenerateManagementKey() async throws {
@@ -534,11 +551,11 @@ final class CLIProxyManager {
         let previousKey = managementKey
         let newKey = UUID().uuidString
         managementKey = newKey
-        configWriteFailed = false
-        syncSecretKeyInConfig()
-        if configWriteFailed {
+        do {
+            try syncSecretKeyInConfig()
+        } catch {
             managementKey = previousKey
-            throw ProxyError.networkError("CPA 8 管理密钥写入配置失败，已保留原密钥")
+            throw error
         }
         
         guard proxyStatus.running else {
@@ -557,7 +574,7 @@ final class CLIProxyManager {
             }
         } catch {
             managementKey = previousKey
-            syncSecretKeyInConfig()
+            try syncSecretKeyInConfig()
             try? await Task.sleep(for: .milliseconds(300))
             try? await start()
             throw error
@@ -584,7 +601,11 @@ final class CLIProxyManager {
 
     enum ProviderSyncResult {
         case stopped, noChange, insufficientEvidence
-        case catalogObserved
+        case superseded
+        /// 同一配置版本中的目录预期；公共 ID 全部重叠时，来源可以刷新但没有可观察的 ID 增删。
+        case accepted(changes: ModelCatalog.ExpectedRegistrationChanges, catalogChanged: Bool)
+        /// 写入已接受，限定窗口未证实目录收敛；后续正常读取须取得受影响模型的变化证据。
+        case observationIncomplete(changes: ModelCatalog.ExpectedRegistrationChanges)
     }
 
     /// 停止状态只保存本地；运行中才提交带条件的写入并观察同一会话。
@@ -622,7 +643,7 @@ final class CLIProxyManager {
         let observationSession = URLSession(configuration: observationConfig)
         defer { observationSession.invalidateAndCancel() }
         let key = catalogKey.flatMap { $0.isEmpty ? nil : $0 }
-        func readCatalog() async throws -> Set<String> {
+        func readCatalog() async throws -> [ModelCatalogEntry] {
             guard let endpoint, isCurrentLocalCatalog(endpoint, session: session) else { throw CancellationError() }
             let result: (Data, URLResponse)
             if let key {
@@ -634,36 +655,78 @@ final class CLIProxyManager {
                 result = try await ModelCatalogClient.fetchConfirmedKeylessLocalCPA(url: endpoint, session: observationSession)
             }
             guard (result.1 as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
-            return Set(try ModelCatalog.parse(result.0).map(\.id))
+            return try ModelCatalog.parse(result.0)
         }
-        let baseline = desired == nil ? nil : try? await readCatalog()
+        let baseline = desired == nil ? nil : (try? await readCatalog()).map { Set($0.map(\.id)) }
+        var priorAccounts: [String: Set<String>] = [:]
+        if let desired, let baseline, let endpoint, !desired.removed.isEmpty,
+           !baseline.isDisjoint(with: desired.removed), !Task.isCancelled,
+           isCurrentLocalCatalog(endpoint, session: session) {
+            // 只确认受影响的移除项。共享证据来自其他账号的正向注册，不从公共 owner 或名称推断。
+            if let sources = try? await AgentModelSourceCatalog.readSources(client: client, configuredProviders: patch.providers) {
+                priorAccounts = sources.accountsByModel().filter { baseline.contains($0.key) }
+            }
+        }
+        let expected = desired?.expectation(before: baseline, priorAccounts: priorAccounts)
         guard !Task.isCancelled, proxyStatus.running, runtimeSessionID == session else { throw CancellationError() }
         try CustomProviderService.shared.stageV8ProviderSync(source: source, patch: data, providers: patch.providers)
         let acceptedTag = try await submitStagedV8ProviderPatch(data, source: source, client: client)
         // 版本回执已成立。换会话只中止观察和旧会话的归属提交，不撤回界面的已接受状态。
         onAccepted()
-        guard !Task.isCancelled, proxyStatus.running, runtimeSessionID == session else { return .insufficientEvidence }
+        guard !Task.isCancelled, proxyStatus.running, runtimeSessionID == session else { return .superseded }
         do { try CustomProviderService.shared.finishV8ProviderSync(accepted: true) }
-        catch { return .insufficientEvidence }
-        guard let desired, let baseline, desired.matches(baseline, beforeWrite: true) else {
+        catch {
+            if let expected { return .observationIncomplete(changes: expected.afterIncompleteObservation()) }
             return .insufficientEvidence
         }
+        guard var changes = expected else { return .insufficientEvidence }
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: .seconds(3))
+        let providers = patch.providers
+        var checkedSources = false
+        func isCurrentWrite() -> Bool {
+            !Task.isCancelled && proxyStatus.running && runtimeSessionID == session
+                && (try? Data(contentsOf: configURL)).map(ManagementAPIClient.providerConfigETag) == acceptedTag
+        }
         while clock.now < deadline {
-            guard !Task.isCancelled, proxyStatus.running, runtimeSessionID == session else { return .insufficientEvidence }
-            guard let current = try? Data(contentsOf: configURL),
-                  ManagementAPIClient.providerConfigETag(current) == acceptedTag else { return .insufficientEvidence }
+            guard isCurrentWrite() else { return .superseded }
             if let catalog = try? await readCatalog() {
-                guard !Task.isCancelled, proxyStatus.running, runtimeSessionID == session else { return .insufficientEvidence }
-                if clock.now < deadline, desired.matches(catalog, beforeWrite: false),
-                   let current = try? Data(contentsOf: configURL),
-                   ManagementAPIClient.providerConfigETag(current) == acceptedTag { return .catalogObserved }
+                guard isCurrentWrite() else { return .superseded }
+                let ids = Set(catalog.map(\.id))
+                var matches = changes.matches(ids)
+                if !matches, !checkedSources, changes.present.isSubset(of: ids),
+                   changes.absent.intersection(ids).isSubset(of: Set(changes.priorAccounts.keys)) {
+                    checkedSources = true
+                    // 仅在目录已满足其他项时复核写前共享来源。复用同一读取方法，并与原截止时间一同取消。
+                    let sources = await withTaskGroup(of: AgentModelSourceCatalog.SourceSnapshot?.self) { group in
+                        group.addTask {
+                            try? await AgentModelSourceCatalog.readSources(client: client, configuredProviders: providers)
+                        }
+                        group.addTask {
+                            try? await clock.sleep(until: deadline)
+                            return nil
+                        }
+                        let first = await group.next() ?? nil
+                        group.cancelAll()
+                        return first
+                    }
+                    guard isCurrentWrite() else { return .superseded }
+                    let observation = changes.observing(ids, sources: sources)
+                    changes = observation.changes
+                    matches = observation.matches
+                }
+                if clock.now < deadline, matches {
+                    let affected = changes.present.union(changes.absent)
+                    let changed = baseline.map { !$0.symmetricDifference(ids).isDisjoint(with: affected) } ?? false
+                    return .accepted(changes: changes, catalogChanged: changed)
+                }
             }
             do { try await Task.sleep(for: .milliseconds(200)) }
-            catch { return .insufficientEvidence }
+            catch { return .superseded }
         }
-        return .insufficientEvidence
+        // 保留未收敛状态和后续读取的证据条件，不能仅因最后一次读取仍旧就解除约束。
+        guard isCurrentWrite() else { return .superseded }
+        return .observationIncomplete(changes: changes.afterIncompleteObservation())
     }
 
     private func prepareV8ProviderPatch(
@@ -726,6 +789,8 @@ final class CLIProxyManager {
                 throw ProxyError.noCompatibleBinary
             }
 
+            // 首次安装也走受管升级。解包、校验和落盘统一归 ProxyStorageManager，
+            // 避免重新引入绕过版本管理、直接覆盖当前二进制文件的安装分支。
             try await performManagedUpgrade(to: versionInfo)
         } catch {
             lastError = error.localizedDescription
@@ -801,101 +866,6 @@ final class CLIProxyManager {
         return data
     }
     
-    private func extractAndInstall(data: Data, assetName: String) async throws {
-        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        
-        defer {
-            try? FileManager.default.removeItem(at: tempDir)
-        }
-        
-        let downloadedFile = tempDir.appendingPathComponent(assetName)
-        try data.write(to: downloadedFile)
-        
-        let binaryURL = URL(fileURLWithPath: binaryPath)
-        
-        if assetName.hasSuffix(".tar.gz") || assetName.hasSuffix(".tgz") {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-            process.arguments = ["-xzf", downloadedFile.path, "-C", tempDir.path]
-            try process.run()
-            process.waitUntilExit()
-            
-            if let binary = try findBinaryInDirectory(tempDir) {
-                if FileManager.default.fileExists(atPath: binaryPath) {
-                    try FileManager.default.removeItem(atPath: binaryPath)
-                }
-                try FileManager.default.copyItem(at: binary, to: binaryURL)
-            } else {
-                throw ProxyError.extractionFailed
-            }
-            
-        } else if assetName.hasSuffix(".zip") {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
-            process.arguments = ["-o", downloadedFile.path, "-d", tempDir.path]
-            try process.run()
-            process.waitUntilExit()
-            
-            if let binary = try findBinaryInDirectory(tempDir) {
-                if FileManager.default.fileExists(atPath: binaryPath) {
-                    try FileManager.default.removeItem(atPath: binaryPath)
-                }
-                try FileManager.default.copyItem(at: binary, to: binaryURL)
-            } else {
-                throw ProxyError.extractionFailed
-            }
-            
-        } else {
-            if FileManager.default.fileExists(atPath: binaryPath) {
-                try FileManager.default.removeItem(atPath: binaryPath)
-            }
-            try FileManager.default.copyItem(at: downloadedFile, to: binaryURL)
-        }
-        
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binaryPath)
-        
-        // Ad-hoc sign the binary to allow execution on macOS
-        let signProcess = Process()
-        signProcess.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-        signProcess.arguments = ["-f", "-s", "-", binaryPath]
-        try? signProcess.run()
-        signProcess.waitUntilExit()
-    }
-    
-    private func findBinaryInDirectory(_ directory: URL) throws -> URL? {
-        let contents = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isExecutableKey, .isRegularFileKey])
-        
-        let binaryNames = ["CLIProxyAPI", "cli-proxy-api", "claude-code-proxy", "proxy"]
-        
-        for name in binaryNames {
-            if let found = contents.first(where: { $0.lastPathComponent.lowercased() == name.lowercased() }) {
-                return found
-            }
-        }
-        
-        for item in contents {
-            var isDirectory: ObjCBool = false
-            if FileManager.default.fileExists(atPath: item.path, isDirectory: &isDirectory) {
-                if isDirectory.boolValue {
-                    if let found = try findBinaryInDirectory(item) {
-                        return found
-                    }
-                } else {
-                    let resourceValues = try item.resourceValues(forKeys: [.isExecutableKey])
-                    if resourceValues.isExecutable == true {
-                        let name = item.lastPathComponent.lowercased()
-                        if !name.hasSuffix(".sh") && !name.hasSuffix(".txt") && !name.hasSuffix(".md") {
-                            return item
-                        }
-                    }
-                }
-            }
-        }
-        
-        return nil
-    }
-    
     func start(resetCrashRecoveryState: Bool = true) async throws {
         guard !isShuttingDown else { throw CancellationError() }
         let requestedSession = runtimeSessionID
@@ -907,6 +877,7 @@ final class CLIProxyManager {
         try Task.checkCancellation()
         guard !isShuttingDown, requestedSession == runtimeSessionID else { throw CancellationError() }
         guard !proxyStatus.running else { return }
+        try prepareConfiguration()
         guard isBinaryInstalled else {
             throw ProxyError.binaryNotFound
         }
@@ -962,7 +933,7 @@ final class CLIProxyManager {
         if usesV8Config { originalLegacyConfig = nil }
         else { originalLegacyConfig = try Data(contentsOf: URL(fileURLWithPath: configPath)) }
         configWriteFailed = false
-        syncSecretKeyInConfig()
+        try syncSecretKeyInConfig()
         // 服务商变更等 v8 管理接口就绪后再提交，避免离线重写整份配置及用户注释。
         
         updateConfigPort(startingPort)

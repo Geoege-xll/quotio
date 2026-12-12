@@ -110,6 +110,101 @@ final class ClaudeConfigurationTransactionTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: defaultFile), bytes)
     }
 
+    func testApplyMenuSnapshotRejectsFileRaceAndRevokedPermissionBeforeWrite() async throws {
+        let service = AgentConfigurationService(homeDirectory: home, environment: [:])
+        var config = configuration(managed: false)
+        config.claudeWrites = [.startupDefault]
+        let row = ["model": "stale-model"]
+        let original = ClaudePublishedMenu.recording(in: [
+            "model": "old-default",
+            "env": ["ANTHROPIC_BASE_URL": config.proxyURL, "ANTHROPIC_AUTH_TOKEN": config.apiKey],
+            "modelPicker": ["options": [row]]
+        ], source: try XCTUnwrap(ClaudePublishedMenu.source(url: config.proxyURL, token: config.apiKey, apiKey: nil)),
+           rows: ["stale-model": try ClaudePublishedMenu.fingerprint(row)])
+        try write(original, to: defaultFile)
+        let source = try XCTUnwrap(ClaudePublishedMenu.source(in: original))
+        let captured = try await service.prepareClaudeMenuSynchronization(source: source)
+        let prepared = try XCTUnwrap(captured)
+        var external = original
+        external["modelPicker"] = ["options": [row, ["model": "external-edit"]]]
+        try write(external, to: defaultFile)
+        let concurrent = try Data(contentsOf: defaultFile)
+        let changed = try await service.generateConfiguration(agent: .claudeCode, config: config, mode: .automatic,
+            detectionService: AgentDetectionService(), availableModels: models, preparedClaudeMenu: prepared)
+        XCTAssertFalse(changed.success)
+        XCTAssertNil(changed.claudeRollback)
+        XCTAssertEqual(try Data(contentsOf: defaultFile), concurrent)
+
+        let current = try await service.prepareClaudeMenuSynchronization(source: source)
+        let revoked = try XCTUnwrap(current)
+        revoked.authorization.invalidate()
+        let denied = try await service.generateConfiguration(agent: .claudeCode, config: config, mode: .automatic,
+            detectionService: AgentDetectionService(), availableModels: models, preparedClaudeMenu: revoked)
+        XCTAssertFalse(denied.success)
+        XCTAssertNil(denied.claudeRollback)
+        XCTAssertEqual(try Data(contentsOf: defaultFile), concurrent)
+        let backups = await service.listBackups(agent: .claudeCode)
+        XCTAssertTrue(backups.isEmpty)
+    }
+
+    func testScopedRoleProjectionUsesMergedEnvironmentAndPreservesManualRows() async throws {
+        let service = AgentConfigurationService(homeDirectory: home, environment: [:])
+        var config = configuration(managed: false)
+        config.claudeWrites = [.role(.opus)]
+        config.modelSlots = [.opus: "sonnet[1m]", .sonnet: "old-draft-model"]
+        let env = ["ANTHROPIC_BASE_URL": config.proxyURL, "ANTHROPIC_AUTH_TOKEN": config.apiKey,
+                   "ANTHROPIC_DEFAULT_SONNET_MODEL": "gateway/live-one", "ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION": "外部说明"]
+        let role = ["model": "opus", "label": "已存标题", "description": "旧目标"]
+        let role1M = ["model": "sonnet[1m]", "label": "Sonnet 1M", "description": "旧目标"]
+        let unknown = ["model": "haiku", "label": "Haiku", "description": "已失效的目标"]
+        let external = ["model": "sonnet", "label": "手工标题", "description": "手工角色说明"]
+        let menu: [String: Any] = ["replaceBuiltInOptions": false, "options": [role, role1M, unknown, external]]
+        let original: [String: Any] = ["env": env, "modelPicker": menu]
+        let publication = try XCTUnwrap(ClaudePublishedMenu.source(in: original))
+        let managed = ClaudePublishedMenu.recording(in: original, source: publication,
+            rows: ["opus": try ClaudePublishedMenu.fingerprint(role),
+                   "sonnet[1m]": try ClaudePublishedMenu.fingerprint(role1M),
+                   "haiku": try ClaudePublishedMenu.fingerprint(unknown)])
+        try write(managed, to: defaultFile)
+        let result = try await generate(service, configuration: config)
+        XCTAssertTrue(result.success, result.error ?? "")
+        let saved = try read(defaultFile)
+        let savedEnv = try XCTUnwrap(saved["env"] as? [String: String])
+        XCTAssertEqual(savedEnv["ANTHROPIC_DEFAULT_OPUS_MODEL"], "sonnet[1m]")
+        XCTAssertEqual(savedEnv["ANTHROPIC_DEFAULT_OPUS_MODEL_DESCRIPTION"], "gateway/live-one[1m]")
+        XCTAssertEqual(savedEnv["ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION"], "外部说明")
+        let savedMenu = try XCTUnwrap(saved["modelPicker"] as? [String: Any])
+        let rows = try XCTUnwrap(savedMenu["options"] as? [[String: String]])
+        XCTAssertEqual(rows.map { $0["description"] }, ["gateway/live-one[1m]", "gateway/live-one[1m]", nil, "手工角色说明"])
+        XCTAssertEqual(rows.map { $0["label"] }, [role["label"], role1M["label"], unknown["label"], external["label"]])
+        XCTAssertEqual(savedMenu["replaceBuiltInOptions"] as? Bool, false)
+        XCTAssertEqual(ClaudePublishedMenu.records(in: saved, source: publication)?["opus"], try ClaudePublishedMenu.fingerprint(rows[0]))
+    }
+
+    func testApplyRollsBackLegacyMenuAndSlotWhenWriterFailsAfterReplacement() async throws {
+        let service = AgentConfigurationService(homeDirectory: home, writeConfigurationData: { data, url in
+            try data.write(to: url, options: .atomic)
+            throw CocoaError(.fileWriteUnknown)
+        }, environment: [:])
+        var config = configuration(managed: false)
+        config.claudeWrites = [.role(.opus)]
+        let settings: [String: Any] = [
+            "env": ["ANTHROPIC_BASE_URL": config.proxyURL, "ANTHROPIC_AUTH_TOKEN": config.apiKey,
+                    "ANTHROPIC_DEFAULT_OPUS_MODEL": "old-role"],
+            "modelPicker": ["replaceBuiltInOptions": true, "options": [["model": "retired[1m]"]],
+                            "quotioManaged": true, "quotioCatalogVersion": 1, "quotioCatalogSource": source()]
+        ]
+        try write(settings, to: defaultFile)
+        let bytes = try Data(contentsOf: defaultFile)
+        let prepared = try await service.prepareClaudeMenuSynchronization(
+            source: XCTUnwrap(ClaudePublishedMenu.source(in: settings)))
+        let result = try await service.generateConfiguration(agent: .claudeCode, config: config, mode: .automatic,
+            detectionService: AgentDetectionService(), availableModels: models, preparedClaudeMenu: XCTUnwrap(prepared))
+        XCTAssertFalse(result.success)
+        XCTAssertNil(result.claudeRollback)
+        XCTAssertEqual(try Data(contentsOf: defaultFile), bytes, "写入后抛错也必须撤回菜单、归属和卡槽")
+    }
+
     func testScopedContextRoundTripsAndPreviewDoesNotExposeCredentials() async throws {
         let service = AgentConfigurationService(homeDirectory: home, environment: [:])
         let original: [String: Any] = ["model": "old-default", "env": [

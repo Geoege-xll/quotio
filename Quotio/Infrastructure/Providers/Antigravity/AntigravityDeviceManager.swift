@@ -22,9 +22,6 @@ actor AntigravityDeviceManager {
     
     // MARK: - Paths
     
-    private static let storagePath = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/Antigravity/User/globalStorage/storage.json")
-    
     private static let profileStorageDir = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent(".quotio/antigravity-profiles")
     
@@ -98,20 +95,31 @@ actor AntigravityDeviceManager {
     
     // MARK: - Storage.json Write
     
-    func writeProfileToStorage(_ profile: DeviceProfile) throws {
-        let storagePath = Self.storagePath
-        guard FileManager.default.fileExists(atPath: storagePath.path) else {
-            Log.warning("storage.json not found, skipping device profile injection")
-            return
+    /// 凭据目录中可能还有其他 IDE 状态，原始字节只保留到本次切换结束，不额外落盘。
+    nonisolated struct StorageChange: Sendable {
+        fileprivate let file: URL
+        fileprivate let original: Data
+        fileprivate let written: Data
+    }
+
+    func writeProfileToStorage(_ profile: DeviceProfile, at file: URL) throws -> StorageChange? {
+        // 新安装的 IDE 可能尚未生成该文件，沿用只同步数据库的行为。
+        // 只有确实不存在时才跳过，权限、格式错误或符号链接不能按空配置覆盖。
+        let attributes: [FileAttributeKey: Any]
+        do {
+            attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+        } catch CocoaError.fileReadNoSuchFile {
+            return nil
         }
-        
-        let content = try String(contentsOf: storagePath, encoding: .utf8)
-        guard let jsonData = content.data(using: .utf8),
-              var json = try JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else {
-            Log.error("Failed to parse storage.json")
-            return
+        guard attributes[.type] as? FileAttributeType == .typeRegular else {
+            throw CocoaError(.fileReadUnsupportedScheme)
         }
-        
+        let original = try Data(contentsOf: file)
+        guard var json = try JSONSerialization.jsonObject(with: original) as? [String: Any],
+              json["telemetry"] == nil || json["telemetry"] is [String: Any] else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+
         // Nested telemetry object
         var telemetry = (json["telemetry"] as? [String: Any]) ?? [:]
         telemetry["machineId"] = profile.machineId
@@ -130,8 +138,29 @@ actor AntigravityDeviceManager {
         json["storage.serviceMachineId"] = profile.devDeviceId
         
         let updatedData = try JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys])
-        try updatedData.write(to: storagePath)
-        
-        Log.debug("Device profile written to storage.json")
+        try Task.checkCancellation()
+        guard updatedData != original else { return nil }
+        try replaceStorage(file, expected: original, with: updatedData)
+        return StorageChange(file: file, original: original, written: updatedData)
+    }
+
+    func restoreStorage(_ change: StorageChange) throws {
+        // 取消也必须完成恢复。如果 IDE 在此期间已自行改写，不能用旧快照覆盖新内容。
+        try replaceStorage(change.file, expected: change.written, with: change.original)
+    }
+
+    private func replaceStorage(_ file: URL, expected: Data, with data: Data) throws {
+        let manager = FileManager.default
+        let temporary = file.appendingPathExtension(UUID().uuidString)
+        try Data().write(to: temporary, options: .withoutOverwriting)
+        defer { try? manager.removeItem(at: temporary) }
+        try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temporary.path)
+        try data.write(to: temporary)
+        guard try manager.attributesOfItem(atPath: file.path)[.type] as? FileAttributeType == .typeRegular,
+              try Data(contentsOf: file) == expected else {
+            throw CocoaError(.fileWriteFileExists)
+        }
+        // 同目录替换，沿用原文件的权限等元数据，不对目标文件直接截断写入。
+        _ = try manager.replaceItemAt(file, withItemAt: temporary)
     }
 }

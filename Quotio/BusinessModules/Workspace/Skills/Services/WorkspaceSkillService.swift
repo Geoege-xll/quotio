@@ -26,7 +26,8 @@ public actor WorkspaceSkillService {
     /// 防止更新等待下载时被卸载，随后又把已卸载的目录写回来。
     private var busySkills: Set<String> = []
     /// 短时复用同一仓库快照，发现、检测和安装不为每个文件重复消耗 GitHub API 配额。
-    private var repositoryTrees: [String: (Date, [TreeEntry])] = [:]
+    /// 树缓存只在当前进程复用，按连续时钟过期，避免调整系统时间后长期命中旧提交。
+    private var repositoryTrees: [String: (ContinuousClock.Instant, [TreeEntry])] = [:]
 
     /// 构造只保存依赖；不创建目录、不迁移用户文件，测试和页面状态初始化均无磁盘副作用。
     public init(homeDir: String = FileManager.default.homeDirectoryForCurrentUser.path, session: URLSession = .shared,
@@ -888,7 +889,9 @@ public actor WorkspaceSkillService {
             throw WorkspaceSkillError.invalidRepository(repo.branch)
         }
         let cacheKey = repo.id + "@" + repo.branch
-        if !forceRefresh, let cached = repositoryTrees[cacheKey], Date().timeIntervalSince(cached.0) < 60 { return cached.1 }
+        if !forceRefresh, let cached = repositoryTrees[cacheKey], cached.0.duration(to: .now) < .seconds(60) {
+            return cached.1
+        }
         let commitData = try await fetchData("https://api.github.com/repos/\(repo.owner)/\(repo.name)/commits/\(branch)")
         let revision = try JSONDecoder().decode(CommitResponse.self, from: commitData).sha
         guard revision.range(of: "^[a-fA-F0-9]{40,64}$", options: .regularExpression) != nil else {
@@ -899,10 +902,12 @@ public actor WorkspaceSkillService {
         guard result.truncated != true, result.tree.count <= 50_000 else { throw WorkspaceSkillError.invalidRepository("仓库目录树不完整或过大") }
         for entry in result.tree { try validateRelativePath(entry.path) }
         let entries = result.tree.map { entry in var entry = entry; entry.revision = revision; return entry }
-        if repositoryTrees.count >= 20, let oldest = repositoryTrees.min(by: { $0.value.0 < $1.value.0 })?.key {
+        // 刷新已缓存的仓库只替换原值，不应在缓存已满时额外驱逐另一项。
+        if repositoryTrees[cacheKey] == nil, repositoryTrees.count >= 20,
+           let oldest = repositoryTrees.min(by: { $0.value.0 < $1.value.0 })?.key {
             repositoryTrees.removeValue(forKey: oldest)
         }
-        repositoryTrees[cacheKey] = (Date(), entries)
+        repositoryTrees[cacheKey] = (.now, entries)
         return entries
     }
 

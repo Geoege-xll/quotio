@@ -16,15 +16,18 @@ final class AgentConfigurationApplyInteractionTests: XCTestCase {
     private actor DirectoryFixture {
         private var ids = ["live-one", "live-two"]
         private var unavailable = false
+        private var platforms: [String: String] = [:]
 
-        func replace(with ids: [String], unavailable: Bool = false) {
+        func replace(with ids: [String], unavailable: Bool = false, platforms: [String: String] = [:]) {
             self.ids = ids
             self.unavailable = unavailable
+            self.platforms = platforms
         }
 
         func models() throws -> [AvailableModel] {
             if unavailable { throw URLError(.notConnectedToInternet) }
-            return ids.map { AvailableModel(id: $0, name: $0, provider: "fixture", isDefault: false) }
+            return ids.map { AvailableModel(id: $0, name: $0, provider: "fixture", isDefault: false,
+                                            displayPlatform: platforms[$0]) }
         }
     }
 
@@ -50,7 +53,8 @@ final class AgentConfigurationApplyInteractionTests: XCTestCase {
             startsBackgroundServices: false, modeManager: OperatingModeManager(defaults: defaults),
             menuBarSettings: MenuBarSettingsManager(defaults: defaults), refreshSettings: RefreshSettingsManager(defaults: defaults),
             warmupSettings: WarmupSettingsManager(defaults: defaults),
-            notificationManager: NotificationManager(testDefaults: defaults, notificationSink: { _ in }))
+            notificationManager: NotificationManager(testDefaults: defaults, notificationSink: { _ in }),
+            proxyManager: CLIProxyManager(testingDirectory: home.appendingPathComponent("proxy")))
         root.apiKeys = ["fixture-client-key"]
         let manager = root.proxyManager, previousStatus = manager.proxyStatus, previousSession = manager.runtimeSessionID
         manager.setRuntimeStateForTesting(running: false, sessionID: UUID())
@@ -316,6 +320,422 @@ final class AgentConfigurationApplyInteractionTests: XCTestCase {
         XCTAssertEqual(disk["model"] as? String, "opus")
         XCTAssertEqual(disk["unknown-root"] as? Bool, true)
         XCTAssertEqual((disk["env"] as? [String: Any])?["ANTHROPIC_AUTH_TOKEN"] as? String, "fixture-client-key")
+    }
+
+    func testApplyButtonSynchronizesLegacyCuratedMenuWithoutSlotEdits() async throws {
+        let f = try fixture()
+        var settings = try XCTUnwrap(JSONSerialization.jsonObject(with: f.original) as? [String: Any])
+        let role = ["model": "opus", "label": "原角色", "description": "原映射"]
+        let retained: [String: Any] = ["model": "live-one[1m]", "label": "我的长窗口",
+                                      "description": "自定义说明", "capabilities": ["future": true]]
+        settings["modelPicker"] = ["replaceBuiltInOptions": true, "future": ["keep": true],
+            "options": [role, ["model": "glm-5.3[1m]", "label": "旧长窗口"], retained,
+                        ["model": "glm/glm-5.3", "label": "旧路由"]]]
+        settings = ClaudeCatalogOwnership.recording(in: settings,
+            source: ClaudeConfigurationPlan.sourceID(url: "http://127.0.0.1:8317/v1", key: "fixture-client-key"))
+        let before = try JSONSerialization.data(withJSONObject: settings)
+        try before.write(to: f.path)
+
+        let session = f.setup.startConfiguration(for: .claudeCode, apiKey: "unrelated-draft-key")
+        let host = NSHostingView(rootView: AgentConfigSheet(viewModel: f.setup, agent: .claudeCode,
+            configurationSessionID: session))
+        let window = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 720, height: 780),
+            styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        try await waitUntil("旧菜单与目录应完成只读回填") {
+            !f.setup.isLoadingConfiguration && f.setup.hasVerifiedClaudeGateway
+        }
+        XCTAssertEqual(f.setup.currentConfiguration?.claudeWrites, [])
+        XCTAssertEqual(try Data(contentsOf: f.path), before)
+        await f.directory.replace(with: ["live-one", "newly-enabled"])
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+        try click("agents.apply".localized(), in: host)
+        try await waitUntil("无卡槽编辑也应完成菜单同步") { f.setup.configResult != nil || f.setup.errorMessage != nil }
+        XCTAssertTrue(f.setup.configResult?.success == true, f.setup.errorMessage ?? "应用未完成")
+
+        let syncBytes = try Data(contentsOf: f.path)
+        let disk = try XCTUnwrap(JSONSerialization.jsonObject(with: syncBytes) as? [String: Any])
+        let menu = try XCTUnwrap(disk["modelPicker"] as? [String: Any])
+        let rows = try XCTUnwrap(menu["options"] as? [[String: Any]])
+        XCTAssertEqual(rows.compactMap { $0["model"] as? String }, ["opus", "live-one[1m]", "newly-enabled"])
+        let repairedRole = ["model": "opus", "label": "原角色", "description": "live-one"]
+        XCTAssertEqual(rows.first as NSDictionary?, repairedRole as NSDictionary)
+        XCTAssertEqual(rows.dropFirst().first as NSDictionary?, retained as NSDictionary)
+        XCTAssertEqual(menu["future"] as? [String: Bool], ["keep": true])
+        XCTAssertEqual(disk["env"] as? NSDictionary, settings["env"] as? NSDictionary)
+        XCTAssertEqual(disk["model"] as? String, "opus")
+        XCTAssertEqual(disk["unknown-root"] as? [String: Bool], ["keep": true])
+        let source = try XCTUnwrap(ClaudePublishedMenu.source(in: disk))
+        let generated = ["model": "newly-enabled", "label": "Newly Enabled",
+                         "description": "agents.claudeMenu.sourceUnknown".localizedStatic()]
+        XCTAssertEqual(rows.last as NSDictionary?, generated as NSDictionary)
+        XCTAssertEqual(ClaudePublishedMenu.records(in: disk, source: source),
+                       ["opus": try ClaudePublishedMenu.fingerprint(repairedRole),
+                        "live-one[1m]": try ClaudePublishedMenu.fingerprint(retained),
+                        "newly-enabled": try ClaudePublishedMenu.fingerprint(generated)])
+        try attachMenu(menu, named: "legacy-menu-first-apply")
+        let firstBackups = await f.service.listBackups(agent: .claudeCode)
+
+        f.setup.retryConfiguration(sessionID: session)
+        await f.setup.applyConfiguration(sessionID: session)
+        XCTAssertEqual(f.setup.configResult?.success, true)
+        let repeatBytes = try Data(contentsOf: f.path)
+        XCTAssertEqual(repeatBytes, syncBytes)
+        let repeatDisk = try XCTUnwrap(JSONSerialization.jsonObject(with: repeatBytes) as? [String: Any])
+        try attachMenu(XCTUnwrap(repeatDisk["modelPicker"] as? [String: Any]), named: "legacy-menu-repeat-apply")
+        let secondBackups = await f.service.listBackups(agent: .claudeCode)
+        XCTAssertEqual(secondBackups.count, firstBackups.count)
+
+        // 恢复目录注册后重新出现裸 ID；从目录添加的行不推导用户的长窗口声明。
+        await f.directory.replace(with: ["live-one", "glm-5.3"])
+        f.setup.retryConfiguration(sessionID: session)
+        await f.setup.applyConfiguration(sessionID: session)
+        XCTAssertEqual(f.setup.configResult?.success, true)
+        let restored = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: f.path)) as? [String: Any])
+        let restoredMenu = try XCTUnwrap(restored["modelPicker"] as? [String: Any])
+        let restoredRows = try XCTUnwrap(restoredMenu["options"] as? [[String: Any]])
+        XCTAssertEqual(restoredRows.compactMap { $0["model"] as? String }, ["opus", "live-one[1m]", "glm-5.3"])
+    }
+
+    func testApplyUsesTheSavedRoleMappingsForPreviewCompletionAndOwnedMenuRows() async throws {
+        let f = try fixture()
+        let gpt = "gpt-6.1-sol", deepseek = "deepseek-flash"
+        let published = "fixture-codex-oauth"
+        await f.directory.replace(with: [gpt, deepseek, published], platforms: [published: "Codex OAuth"])
+        var settings = try XCTUnwrap(JSONSerialization.jsonObject(with: f.original) as? [String: Any])
+        var env = try XCTUnwrap(settings["env"] as? [String: String])
+        let mappings: [ModelSlot: String] = [.opus: gpt, .fable: deepseek, .sonnet: deepseek, .haiku: deepseek]
+        for (slot, model) in mappings {
+            let key = ClaudeModelPresentation.roleModelKey(slot)
+            env[key] = model
+            env[key + "_DESCRIPTION"] = (slot == .opus ? "openai/" : "deepseek/") + model
+        }
+        settings["env"] = env
+        let oldNotes = ["deepseek/deepseek-flash", "openai/gpt-6.1-terra", "openai/gpt-6.2-sol", "deepseek/deepseek-flash"]
+        let slots: [ModelSlot] = [.opus, .fable, .sonnet, .haiku]
+        let manual = ["model": "manual-custom", "label": "我的模型", "description": "手工说明"]
+        let roles: [[String: Any]] = zip(slots, oldNotes).map { slot, note in
+            ["model": slot.rawValue, "label": "已存 " + slot.rawValue, "description": note, "futureRole": ["keep": true]]
+        }
+        settings["modelPicker"] = ["replaceBuiltInOptions": true, "options": roles + [manual], "futureMenu": true]
+        settings = ClaudeCatalogOwnership.recording(in: settings,
+            source: ClaudeConfigurationPlan.sourceID(url: "http://127.0.0.1:8317/v1", key: "fixture-client-key"))
+        let source = try XCTUnwrap(ClaudePublishedMenu.source(in: settings))
+        settings = ClaudePublishedMenu.recording(in: settings, source: source, rows: [:])
+        try JSONSerialization.data(withJSONObject: settings).write(to: f.path)
+        let session = f.setup.startConfiguration(for: .claudeCode, apiKey: "unrelated-draft-key")
+        try await waitUntil("等待回填角色和验证目录") { !f.setup.isLoadingConfiguration && f.setup.hasVerifiedClaudeGateway }
+
+        func preview() throws -> [ClaudeModelPanelPreview.PreviewRow] {
+            let config = try XCTUnwrap(f.setup.currentConfiguration)
+            return ClaudeModelPanelPreview(configuration: config, configurationPlan: f.setup.claudeCompatibilityPlan)
+                .previewRows(showsCompletion: false)
+        }
+        func saved() throws -> (env: [String: String], menu: [String: Any], roles: [[String: Any]]) {
+            let disk = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: f.path)) as? [String: Any])
+            let menu = try XCTUnwrap(disk["modelPicker"] as? [String: Any])
+            return (try XCTUnwrap(disk["env"] as? [String: String]), menu, try XCTUnwrap(menu["options"] as? [[String: Any]]))
+        }
+        func attachRoleSettings(named name: String) throws {
+            // 取实际隔离写盘结果，仅输出模型相关白名单，供同一份 CLI 终端探针对照渲染。
+            let disk = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: f.path)) as? [String: Any])
+            let saved = try saved()
+            let keys = Set(slots.flatMap { slot in
+                let key = ClaudeModelPresentation.roleModelKey(slot)
+                return [key, key + "_NAME", key + "_DESCRIPTION"]
+            })
+            try attachMenu(["model": try XCTUnwrap(disk["model"] as? String),
+                            "env": saved.env.filter { keys.contains($0.key) },
+                            "modelPicker": saved.menu], named: name)
+        }
+        XCTAssertEqual(f.setup.currentConfiguration?.claudeWrites, [])
+        try attachRoleSettings(named: "role-settings-before-apply")
+        let initialPreview = try preview()
+        await f.setup.applyConfiguration(sessionID: session)
+        XCTAssertTrue(f.setup.configResult?.success == true, f.setup.configResult?.error ?? "")
+        let repaired = try saved()
+        XCTAssertEqual(repaired.env, env)
+        let configuredDefault = try XCTUnwrap(initialPreview.first { $0.id == nil })
+        XCTAssertEqual(configuredDefault.title, "Default")
+        XCTAssertEqual(configuredDefault.description, ["openai/gpt-6.1-sol", "agents.claudeMenu.context".localized(),
+                                                        "agents.claude.scoped.contextCLI".localized()].joined(separator: " · "))
+        for (index, slot) in slots.enumerated() {
+            var expected = roles[index]
+            expected["description"] = env[ClaudeModelPresentation.roleModelKey(slot) + "_DESCRIPTION"]
+            XCTAssertEqual(repaired.roles[index] as NSDictionary, expected as NSDictionary)
+            XCTAssertEqual(initialPreview.first { $0.id == slot }?.description, expected["description"] as? String)
+        }
+        XCTAssertEqual(repaired.roles.first { $0["model"] as? String == "manual-custom" } as NSDictionary?, manual as NSDictionary)
+        XCTAssertEqual(repaired.roles.first { $0["model"] as? String == published }?["description"] as? String, "OpenAI")
+        XCTAssertEqual(repaired.menu["futureMenu"] as? Bool, true)
+        try attachRoleSettings(named: "role-settings-after-no-edit-apply")
+
+        // 改写一个槽位，终端右栏必须跟随这个槽的上下文，保留同型号的其他槽和已有标题。
+        f.setup.updateModelSlot(.opus, model: deepseek + "[1m]")
+        let editedPreview = try preview()
+        await f.setup.applyConfiguration(sessionID: session)
+        XCTAssertTrue(f.setup.configResult?.success == true, f.setup.configResult?.error ?? "")
+        let edited = try saved()
+        var editedEnv = env
+        editedEnv["ANTHROPIC_DEFAULT_OPUS_MODEL"] = deepseek + "[1m]"
+        editedEnv["ANTHROPIC_DEFAULT_OPUS_MODEL_NAME"] = "Opus"
+        editedEnv["ANTHROPIC_DEFAULT_OPUS_MODEL_DESCRIPTION"] = "deepseek/deepseek-flash[1m]"
+        XCTAssertEqual(edited.env, editedEnv)
+        XCTAssertEqual(editedPreview.first { $0.id == .opus }?.description, "deepseek/deepseek-flash[1m]")
+        XCTAssertEqual(editedPreview.first { $0.id == nil }?.description, "deepseek/deepseek-flash[1m]")
+        XCTAssertEqual(edited.roles.first?["description"] as? String, "deepseek/deepseek-flash[1m]")
+        XCTAssertEqual(edited.roles.first?["label"] as? String, "已存 opus")
+        XCTAssertEqual(edited.roles.dropFirst().prefix(3).map { $0 as NSDictionary },
+                       repaired.roles.dropFirst().prefix(3).map { $0 as NSDictionary })
+        try attachRoleSettings(named: "role-settings-after-edited-apply")
+    }
+
+    func testApplyUsesCompleteCPACatalogForAliasWithEquivalentClaudeCredentials() async throws {
+        let f = try fixture()
+        let alias = "https://fixture-cpa-alias.invalid/tenant"
+        let token = "fixture-saved-client-key"
+        let stillRegistered: [String: Any] = ["model": "non-claude-live", "label": "原有名称", "future": true]
+        let canary = ["model": "claude-canary", "label": "保留行"]
+        let input = ClaudePublishedMenu.recording(in: [
+            "env": ["ANTHROPIC_BASE_URL": alias, "ANTHROPIC_AUTH_TOKEN": token, "ANTHROPIC_API_KEY": token],
+            "modelPicker": ["replaceBuiltInOptions": true, "options": [stillRegistered, canary]]
+        ], source: try XCTUnwrap(ClaudePublishedMenu.source(url: alias, token: token, apiKey: token)),
+           rows: ["non-claude-live": try ClaudePublishedMenu.fingerprint(stillRegistered),
+                  "claude-canary": try ClaudePublishedMenu.fingerprint(canary)])
+        let before = try JSONSerialization.data(withJSONObject: input, options: [.sortedKeys])
+        try before.write(to: f.path)
+        let directory = f.directory
+        await directory.replace(with: ["non-claude-live", "claude-canary"])
+        let setup = AgentSetupViewModel(configurationService: f.service,
+            fetchModels: { url, key in
+                XCTAssertEqual(url, alias + "/v1")
+                XCTAssertEqual(key, token, "使用 CLI 保存的凭据，不借用窗口传入的其他 key")
+                return try await directory.models()
+            }, fetchClaudeModelSelection: { url, bearer, apiKey in
+                XCTAssertEqual(url, alias + "/v1")
+                XCTAssertEqual(bearer, token)
+                XCTAssertEqual(apiKey, token)
+                // Claude 协议返回完整的兼容子集，依旧不能证明普通 CPA 目录里的 A 已下架。
+                let subset = AvailableModel(id: "claude-canary", name: "Canary", provider: "fixture", isDefault: false)
+                return .init(catalog: [subset], candidates: [subset])
+            }, configurationEndpoint: { alias }, detectAgentStatuses: { _ in [] })
+        let session = setup.startConfiguration(for: .claudeCode, apiKey: "unrelated-fixture-key")
+        try await waitUntil("已绑定别名应按完整目录完成回填") { setup.hasVerifiedClaudeGateway }
+        XCTAssertEqual(Set(setup.currentModelCandidates.map(\.id)), ["non-claude-live", "claude-canary"])
+
+        await setup.applyConfiguration(sessionID: session)
+        XCTAssertEqual(setup.configResult?.success, true, setup.errorMessage ?? "")
+        XCTAssertEqual(try Data(contentsOf: f.path), before, "Claude 子集缺少 A 时不得删盘或重写文件")
+        let first = try savedMenu(at: f.path)
+        XCTAssertEqual(first.rows.map { $0["model"] as? String }, ["non-claude-live", "claude-canary"])
+        try attachMenu(first.menu, named: "alias-menu-while-registered")
+
+        await directory.replace(with: ["claude-canary"])
+        setup.retryConfiguration(sessionID: session)
+        await setup.applyConfiguration(sessionID: session)
+        XCTAssertEqual(setup.configResult?.success, true, setup.errorMessage ?? "")
+        let second = try savedMenu(at: f.path)
+        XCTAssertEqual(second.rows.map { $0["model"] as? String }, ["claude-canary"])
+        XCTAssertEqual(second.rows.first as NSDictionary?, canary as NSDictionary)
+        try attachMenu(second.menu, named: "alias-menu-after-withdrawal")
+    }
+
+    func testApplyPreservesLegacyCuratedDuplicatesUntilCompleteCatalogWithdrawsGroup() async throws {
+        let f = try fixture()
+        var input = try XCTUnwrap(JSONSerialization.jsonObject(with: f.original) as? [String: Any])
+        let role = ["model": "opus", "label": "保留角色", "description": "live-one"]
+        let live1: [String: Any] = ["model": "shared[1m]", "label": "账号甲", "extra": ["keep": true]]
+        let live2: [String: Any] = ["model": "shared[1m]", "label": "账号乙", "description": "自定义说明"]
+        let old1 = ["model": "withdrawn", "label": "旧账号甲"]
+        let old2 = ["model": "withdrawn", "label": "旧账号乙"]
+        input["modelPicker"] = ["replaceBuiltInOptions": true, "options": [live1, old1, role, live2, old2]]
+        input = ClaudeCatalogOwnership.recording(in: input,
+            source: ClaudeConfigurationPlan.sourceID(url: "http://127.0.0.1:8317/v1", key: "fixture-client-key"))
+        try JSONSerialization.data(withJSONObject: input).write(to: f.path)
+        await f.directory.replace(with: ["live-one", "shared"])
+
+        let session = f.setup.startConfiguration(for: .claudeCode, apiKey: "unrelated-fixture-key")
+        try await waitUntil("旧菜单与当前目录应完成回填") { f.setup.hasVerifiedClaudeGateway }
+        await f.setup.applyConfiguration(sessionID: session)
+        XCTAssertEqual(f.setup.configResult?.success, true, f.setup.errorMessage ?? "")
+        let first = try savedMenu(at: f.path)
+        XCTAssertEqual(first.rows as NSArray, [live1, role, live2] as NSArray)
+        try attachMenu(first.menu, named: "legacy-duplicate-menu-while-registered")
+        let firstBytes = try Data(contentsOf: f.path)
+
+        f.setup.retryConfiguration(sessionID: session)
+        await f.setup.applyConfiguration(sessionID: session)
+        XCTAssertEqual(f.setup.configResult?.success, true)
+        XCTAssertEqual(try Data(contentsOf: f.path), firstBytes, "相同目录重复应用应保留字段、顺序和原字节")
+
+        await f.directory.replace(with: ["live-one"])
+        f.setup.retryConfiguration(sessionID: session)
+        await f.setup.applyConfiguration(sessionID: session)
+        XCTAssertEqual(f.setup.configResult?.success, true)
+        let withdrawn = try savedMenu(at: f.path)
+        XCTAssertEqual(withdrawn.rows as NSArray, [role] as NSArray, "迁移后仍应整组撤下已停用的重复选择器")
+        try attachMenu(withdrawn.menu, named: "legacy-duplicate-menu-after-withdrawal")
+    }
+
+    private func savedMenu(at file: URL) throws -> (menu: [String: Any], rows: [[String: Any]]) {
+        let settings = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        let menu = try XCTUnwrap(settings["modelPicker"] as? [String: Any])
+        return (menu, try XCTUnwrap(menu["options"] as? [[String: Any]]))
+    }
+
+    private func attachMenu(_ menu: [String: Any], named name: String) throws {
+        // 保留实际写后回读的合成菜单投影，附件不含 env 或认证。
+        let data = try JSONSerialization.data(withJSONObject: menu, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+        let attachment = XCTAttachment(data: data, uniformTypeIdentifier: "public.json")
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    func testApplyPublishedAppendUsesSavedClaudeAuthenticationAndRejectsUnverifiedDirectory() async throws {
+        let f = try fixture()
+        var input = try XCTUnwrap(JSONSerialization.jsonObject(with: f.original) as? [String: Any])
+        var env = try XCTUnwrap(input["env"] as? [String: String])
+        let token = try XCTUnwrap(env["ANTHROPIC_AUTH_TOKEN"])
+        env["ANTHROPIC_API_KEY"] = token
+        input["env"] = env
+        let retired = ["model": "removed-provider-model", "label": "旧受管行"]
+        let manual: [String: Any] = ["model": "manual-model", "label": "手选", "future": ["keep": 1]]
+        let duplicate = ["model": "manual-model", "label": "另一条手选"]
+        input["modelPicker"] = ["replaceBuiltInOptions": false, "options": [manual, retired, duplicate]]
+        input = ClaudePublishedMenu.recording(in: input, source: try XCTUnwrap(ClaudePublishedMenu.source(in: input)),
+            rows: ["removed-provider-model": try ClaudePublishedMenu.fingerprint(retired)])
+        let before = try JSONSerialization.data(withJSONObject: input)
+        try before.write(to: f.path)
+        let directory = f.directory
+        let setup = AgentSetupViewModel(configurationService: f.service,
+            fetchModels: { _, key in
+                XCTAssertEqual(key, token)
+                return try await directory.models()
+            }, configurationEndpoint: { "http://127.0.0.1:8317" }, detectAgentStatuses: { _ in [] })
+        let session = setup.startConfiguration(for: .claudeCode, apiKey: "unrelated-client-key")
+        try await waitUntil("应只用磁盘里实际的 Claude 凭据回填") { setup.hasVerifiedClaudeGateway }
+        setup.updateModelSlot(.opus, model: "live-two")
+
+        for unavailable in [true, false] {
+            await directory.replace(with: [], unavailable: unavailable)
+            await setup.applyConfiguration(sessionID: session)
+            XCTAssertNotNil(setup.errorMessage)
+            XCTAssertNil(setup.configResult)
+            XCTAssertEqual(try Data(contentsOf: f.path), before)
+        }
+        await directory.replace(with: ["live-two"])
+        // 客户端目录已能读取但辅助来源未完整返回时，菜单与本轮卡槽仍然共用原提交屏障。
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        let metadata = LifecycleHTTPState { request, index in
+            XCTAssertEqual(request.url?.path, "/v8/management/credentials")
+            return index == 1 ? .replyStatus(#"{"error":"fixture unauthorized"}"#, 401)
+                : .reply(#"{"files":[]}"#)
+        }
+        LifecycleHTTPProtocol.register(metadata, host: host)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [LifecycleHTTPProtocol.self]
+        let client = ManagementAPIClient(baseURL: "https://" + host + ManagementAPIClient.managementPath,
+            authKey: "fixture-management-key", configuration: configuration)
+        addTeardownBlock {
+            await client.invalidate()
+            LifecycleHTTPProtocol.remove(host: host)
+        }
+        f.root.customProvidersForTesting = []
+        f.root.setAuthImportClientForTesting(client)
+        setup.quotaViewModel = f.root
+        await setup.applyConfiguration(sessionID: session)
+        XCTAssertNotNil(setup.errorMessage)
+        XCTAssertNil(setup.configResult)
+        XCTAssertEqual(try Data(contentsOf: f.path), before)
+
+        await setup.applyConfiguration(sessionID: session)
+        XCTAssertEqual(setup.configResult?.success, true, setup.errorMessage ?? "")
+        XCTAssertEqual(metadata.requestCount, 2)
+        let disk = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: f.path)) as? [String: Any])
+        let menu = try XCTUnwrap(disk["modelPicker"] as? [String: Any])
+        let rows = try XCTUnwrap(menu["options"] as? [[String: Any]])
+        XCTAssertEqual(rows.compactMap { $0["model"] as? String }, ["manual-model", "manual-model", "live-two"])
+        XCTAssertEqual(rows.first as NSDictionary?, manual as NSDictionary)
+        XCTAssertEqual(rows.dropFirst().first as NSDictionary?, duplicate as NSDictionary)
+        XCTAssertEqual(menu["replaceBuiltInOptions"] as? Bool, false)
+        XCTAssertEqual((disk["env"] as? [String: String])?["ANTHROPIC_DEFAULT_OPUS_MODEL"], "live-two")
+        XCTAssertEqual((disk["env"] as? [String: String])?["ANTHROPIC_API_KEY"], env["ANTHROPIC_API_KEY"])
+        XCTAssertEqual((disk["env"] as? [String: String])?["ANTHROPIC_AUTH_TOKEN"], token)
+        try await f.service.rollbackClaudeConfiguration(XCTUnwrap(setup.configResult?.claudeRollback))
+        XCTAssertEqual(try Data(contentsOf: f.path), before, "卡槽与菜单使用同一回滚回执")
+    }
+
+    func testApplyRejectsUnequalOrAPIKeyOnlyClaudeCredentialsWithoutCatalogFallback() async throws {
+        for bearer in ["", "fixture-distinct-bearer"] {
+            let f = try fixture()
+            let url = "http://127.0.0.1:8317"
+            let apiKey = "fixture-distinct-x-api-key"
+            var env = ["ANTHROPIC_BASE_URL": url, "ANTHROPIC_API_KEY": apiKey]
+            if !bearer.isEmpty { env["ANTHROPIC_AUTH_TOKEN"] = bearer }
+            let protected = ["model": "only-in-complete-catalog", "label": "保留受管行"]
+            let input = ClaudePublishedMenu.recording(in: [
+                "env": env, "modelPicker": ["replaceBuiltInOptions": false, "options": [protected]]
+            ], source: try XCTUnwrap(ClaudePublishedMenu.source(url: url, token: bearer, apiKey: apiKey)),
+               rows: ["only-in-complete-catalog": try ClaudePublishedMenu.fingerprint(protected)])
+            let before = try JSONSerialization.data(withJSONObject: input)
+            try before.write(to: f.path)
+
+            let setup = AgentSetupViewModel(configurationService: f.service,
+                fetchModels: { _, _ in
+                    XCTFail("认证不等价时，不能切换到普通目录或借用其他凭据")
+                    throw URLError(.userAuthenticationRequired)
+                }, fetchClaudeModelSelection: { _, token, key in
+                    XCTAssertEqual(token, bearer)
+                    XCTAssertEqual(key, apiKey)
+                    let canary = AvailableModel(id: "claude-canary", name: "Canary", provider: "fixture", isDefault: false)
+                    return .init(catalog: [canary], candidates: [canary])
+                }, configurationEndpoint: { url }, detectAgentStatuses: { _ in [] })
+            let session = setup.startConfiguration(for: .claudeCode, apiKey: "unrelated-fixture-key")
+            try await waitUntil("合法 Claude 子集仍可用于配置页浏览") { setup.hasVerifiedClaudeGateway }
+            XCTAssertEqual(setup.currentModelCandidates.map(\.id), ["claude-canary"])
+            await setup.applyConfiguration(sessionID: session)
+            XCTAssertNotNil(setup.errorMessage)
+            XCTAssertNil(setup.configResult)
+            XCTAssertEqual(try Data(contentsOf: f.path), before)
+            let backups = await f.service.listBackups(agent: .claudeCode)
+            XCTAssertTrue(backups.isEmpty)
+        }
+    }
+
+    func testModelMenuPreviewTracksSlotDraftAndKeepsSavedAppendMenu() {
+        // 只用值类型重现已载入的旧菜单；无需初始化代理单例或读写本机 Claude 文件。
+        var draft = AgentConfiguration(agent: .claudeCode, proxyURL: "https://preview.invalid/v1", apiKey: "")
+        draft.claudeDefaultModel = "opus"
+        draft.modelSlots = [.opus: "live-one"]
+        draft.claudeWrites = []
+        draft.claudeModelPicker = .read([
+            "replaceBuiltInOptions": false,
+            "options": [["model": "glm-4.7", "future": true], ["model": "glm-5"]]
+        ] as [String: Any])
+        let savedMenu = draft.claudeModelPicker
+        func rows(completion: Bool = false) -> [ClaudeModelPanelPreview.PreviewRow] {
+            let plan = ClaudeConfigurationPlan(configuration: draft, availableModels: [])
+            return ClaudeModelPanelPreview(configuration: draft, configurationPlan: plan).previewRows(showsCompletion: completion)
+        }
+
+        let initial = rows()
+        XCTAssertEqual(initial.map(\.id), [nil] + ModelSlot.allCases.map(Optional.some))
+        XCTAssertFalse(initial.contains { ($0.title + $0.description).contains("glm-") })
+        XCTAssertEqual(initial.first { $0.id == .fable }?.description, "agents.claude.fable.nativeDefault".localized())
+        XCTAssertEqual(savedMenu.mode, .append)
+
+        draft.modelSlots[.opus] = "glm-5"
+        let edited = rows()
+        XCTAssertTrue(edited.first { $0.id == .opus }?.description.contains("glm-5") == true)
+        XCTAssertTrue(edited.first { $0.id == nil }?.description.contains("glm-5") == true)
+        XCTAssertFalse(edited.contains { ($0.title + $0.description).contains("glm-4.7") })
+        XCTAssertTrue(rows(completion: true).first { $0.title == "/model opus" }?.description.contains("glm-5") == true)
+        XCTAssertEqual(draft.claudeModelPicker, savedMenu)
     }
 
     func testCPARefreshOffersNewModelAndOnlyEnrichesExactRegisteredIDs() async throws {

@@ -836,37 +836,33 @@ struct ProvidersScreen: View {
         let revision = UUID()
         providerSyncRevision = revision
         providerSyncStatus = "accounts.providerSync.localSaved"
-        let source = viewModel.refreshContext(), sourceClient = viewModel.apiClient, clientKeys = viewModel.apiKeys
+        let source = viewModel.refreshContext(), client = viewModel.apiClient, clientKeys = viewModel.apiKeys
         Task { @MainActor in
-            var refresh: QuotaViewModel.AccountModelCatalogRefresh?
+            // 排队期间连接若已切换，不将旧页面的保存附到新的管理会话。
+            guard viewModel.canUseRefreshSource(source), viewModel.apiClient === client, viewModel.apiKeys == clientKeys else {
+                if providerSyncRevision == revision { providerSyncStatus = "accounts.providerSync.unconfirmed" }
+                return
+            }
+            var accepted = false
             do {
-                let result = try await viewModel.proxyManager.syncCustomProvidersToConfig(
-                    catalogKey: clientKeys.first, removingProviderID: removingProviderID
-                ) {
-                    // 接受后立即失效旧目录；旧客户端的回执不得触发另一来源的刷新。
-                    if viewModel.apiClient === sourceClient, viewModel.apiKeys == clientKeys {
-                        refresh = viewModel.invalidateModelsAfterCPAAccountChange(source: source)
-                    }
+                let result = try await viewModel.syncConfiguredProviderModels(removingProviderID: removingProviderID) {
+                    accepted = true
                     if providerSyncRevision == revision {
                         providerSyncStatus = "accounts.providerSync.observing"
                     }
                 }
-                // 目录返回时再核对发起操作的客户端与凭据；变化后不能将旧观察呈现为同步完成。
-                let observationIsCurrent = refresh != nil && viewModel.canUseRefreshSource(source)
-                    && viewModel.apiClient === sourceClient && viewModel.apiKeys == clientKeys
                 if providerSyncRevision == revision {
                     switch result {
                     case .stopped: providerSyncStatus = "accounts.providerSync.stopped"
                     case .noChange: providerSyncStatus = "accounts.providerSync.noChange"
-                    case .catalogObserved where observationIsCurrent:
-                        providerSyncStatus = "accounts.providerSync.observed"
-                    case .catalogObserved, .insufficientEvidence: providerSyncStatus = "accounts.providerSync.insufficient"
+                    case .accepted(_, true): providerSyncStatus = "accounts.providerSync.observed"
+                    case .accepted, .observationIncomplete, .insufficientEvidence, .superseded:
+                        providerSyncStatus = "accounts.providerSync.insufficient"
                     }
                 }
-                await viewModel.refreshModelsAfterCPAAccountChange(refresh)
             } catch is CancellationError {
                 if providerSyncRevision == revision {
-                    providerSyncStatus = refresh == nil ? "accounts.providerSync.unconfirmed" : "accounts.providerSync.insufficient"
+                    providerSyncStatus = accepted ? "accounts.providerSync.insufficient" : "accounts.providerSync.unconfirmed"
                 }
             } catch ManagementAPIClient.ProviderConfigError.conflict {
                 if providerSyncRevision == revision { providerSyncStatus = "accounts.providerSync.conflict" }

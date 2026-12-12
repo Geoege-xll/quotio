@@ -4,6 +4,18 @@
 import SwiftUI
 import Charts
 
+/// 只有工具调用柱状图及其读数使用这份悬停状态。命中日期变化时再发布，
+/// 避免同一天内移动鼠标触发重复更新，生命周期仍由趋势卡片持有。
+@MainActor @Observable
+final class UsageTrendHoverState {
+    private(set) var date: Date?
+
+    func select(_ date: Date?) {
+        guard self.date != date else { return }
+        self.date = date
+    }
+}
+
 /// 单层卡片承载工具调用每日柱状趋势。
 /// 悬停状态仅由覆盖层与读数观察，鼠标移动不会重新聚合账本或构造整页图表。
 struct ClientAnalyticsDailyTrend: View {

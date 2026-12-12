@@ -160,7 +160,11 @@ extension AgentConfiguration {
     nonisolated func claudePickerDescription(for option: ClaudeModelPickerOption) -> String {
         if let formatted = ClaudeModelPresentation.magpieOption(option) { return formatted.description }
         let custom = option.description.trimmingCharacters(in: .whitespacesAndNewlines)
-        return custom.isEmpty ? claudeResolvedSelector(option.selector) : custom
+        if !custom.isEmpty { return custom }
+        if ClaudeModelReference(option.selector).role != nil {
+            return claudeRolePresentation(availableModels: []).description(for: option.selector) ?? ""
+        }
+        return claudeResolvedSelector(option.selector)
     }
 
     /// 只为说明和预览解析角色；输出到菜单的 model 仍保留角色引用。
@@ -200,5 +204,26 @@ extension AgentConfiguration {
             return .object(row)
         })
         return try JSONSerialization.jsonObject(with: JSONEncoder().encode(fields))
+    }
+}
+
+extension AgentModelCatalogService {
+    /// 使用实际 Bearer 凭据读取 CPA 普通目录，拒绝重定向、错误正文及未完成分页。
+    /// 此次目录用于证明菜单项缺席，因此不拿 Claude 子集或配置页筛选候选补全它。
+    @concurrent
+    static func fetchCPAClaudeMenuSelection(baseURL: String, token: String, session: URLSession? = nil)
+        async throws -> Selection {
+        guard let url = ModelCatalogClient.modelsURL(baseURL: baseURL),
+              !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              token.rangeOfCharacter(from: .controlCharacters) == nil else { throw URLError(.badURL) }
+        let (data, response) = try await ModelCatalogClient.fetch(url: url, apiKey: token, session: session,
+                                                                  verifiesCredential: true)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+        let entries = try ModelCatalog.parse(data)
+        guard ModelCatalog.isCompleteForMenu(data, entries: entries) else {
+            throw URLError(.badServerResponse)
+        }
+        let models = ModelCatalog.agentSetupModels(from: entries)
+        return .init(catalog: models, candidates: models)
     }
 }

@@ -4,7 +4,6 @@ import SwiftUI
 /// 隐藏时关闭交互及辅助功能访问，从而保留原生 ScrollView 的偏移、展开状态和筛选。
 /// 可见性单独传给查询／扫描生命周期，隐藏页面不会因保留视图而继续读取日志或轮询 SQL。
 struct StatisticsAnalyticsScreen: View {
-    let clientUsage: ClientUsageViewModel
     let callAnalytics: CallAnalyticsViewModel
     /// 只注入页面实际读取的 CPA 服务和账号数量，避免订阅整个配额模型；
     /// 同时允许原生窗口回归使用临时账本，不触碰真实代理或用户会话。

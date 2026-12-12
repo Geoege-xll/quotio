@@ -29,6 +29,8 @@ nonisolated struct ModelCatalogEntry: Identifiable, Equatable, Sendable {
     /// 可选展示名称和明确容量只作为元数据，不能替代实际可请求 ID；旧构造调用保持兼容。
     var name: String? = nil
     var contextWindow: Int? = nil
+    var displaySource: AvailableModel.ModelSource? = nil
+    var sourceIssue: AvailableModel.SourceIssue? = nil
 
     /// Owner metadata fit for display, or `nil` when the endpoint reported
     /// nothing usable (field absent, empty, or whitespace only).
@@ -71,6 +73,7 @@ nonisolated enum ModelCatalogFreshness: Equatable, Sendable {
 nonisolated struct ModelCatalogState: Equatable, Sendable {
     /// Entries currently on screen, deduplicated by ID and sorted.
     private(set) var entries: [ModelCatalogEntry] = []
+    private var priorProviderModelIDs: Set<String> = []
 
     private(set) var freshness: ModelCatalogFreshness = .never
 
@@ -102,9 +105,11 @@ nonisolated struct ModelCatalogState: Equatable, Sendable {
         return token
     }
 
-    mutating func complete(entries: [ModelCatalogEntry], fetchedAt: Date, requestID: UUID) {
+    mutating func complete(entries: [ModelCatalogEntry], fetchedAt: Date, requestID: UUID,
+                           priorProviderModelIDs: Set<String> = []) {
         guard self.requestID == requestID else { return }
         apply(entries: entries, fetchedAt: fetchedAt)
+        self.priorProviderModelIDs = priorProviderModelIDs
     }
 
     mutating func fail(requestID: UUID) {
@@ -116,10 +121,21 @@ nonisolated struct ModelCatalogState: Equatable, Sendable {
     mutating func apply(entries: [ModelCatalogEntry], fetchedAt: Date) {
         requestID = nil
         self.entries = ModelCatalog.displayEntries(entries)
+        priorProviderModelIDs = []
         freshness = .live(fetchedAt: fetchedAt)
         isLoading = false
         lastFetchFailed = false
         hasCompletedFetch = true
+    }
+
+    /// 仅撤回本快照中曾借用写前证明的条目。调用方决定是否同时结束在途读取。
+    @discardableResult
+    mutating func withdrawProviderModels(_ ids: Set<String>) -> Bool {
+        let affected = priorProviderModelIDs.intersection(ids)
+        guard !affected.isEmpty else { return false }
+        entries.removeAll { affected.contains($0.id) }
+        priorProviderModelIDs.subtract(affected)
+        return true
     }
 
     /// Records a failed fetch, keeping any earlier response but demoting it to stale.
@@ -156,6 +172,61 @@ nonisolated enum ModelCatalogError: LocalizedError, Equatable {
 }
 
 nonisolated enum ModelCatalog {
+    /// 同一 CPA 账号写入后的目录证据，只用于检查读到的快照，不增删候选。
+    struct ExpectedRegistrationChanges: Sendable {
+        let present: Set<String>
+        let absent: Set<String>
+        let hasVisibleDelta: Bool
+        var editedAccountID: String? = nil
+        var priorAccounts: [String: Set<String>] = [:]
+
+        func matches(_ catalog: Set<String>) -> Bool {
+            present.isSubset(of: catalog) && absent.isDisjoint(with: catalog)
+        }
+
+        struct Observation {
+            let changes: ExpectedRegistrationChanges
+            let matches: Bool
+            var priorModelIDs: Set<String> = []
+            var withdrawnPriorModelIDs: Set<String> = []
+            var usedPriorAccounts: Bool { !priorModelIDs.isEmpty }
+        }
+
+        /// 对每个仍可见的移除项查证当前来源；明确失效的写前证明从本次保存中撤销，后续 503 不得复活。
+        func observing(_ catalog: Set<String>, sources: AgentModelSourceCatalog.SourceSnapshot?) -> Observation {
+            guard let sources, let editedAccountID, !absent.isEmpty else {
+                return Observation(changes: self, matches: matches(catalog))
+            }
+            let current = sources.accountsByModel()
+            var changes = self
+            for (model, accounts) in priorAccounts {
+                let retained = accounts.filter { !sources.checked($0) || current[model]?.contains($0) == true }
+                changes.priorAccounts[model] = retained.isEmpty ? nil : retained
+            }
+            func currentlyRegistered(_ model: String) -> Bool {
+                current[model]?.contains(where: { $0 != editedAccountID }) == true
+            }
+            // 若已由另一启用账号接替，则当前正向证据足以保留同一 ID。
+            let withdrawn = Set(priorAccounts.keys.filter {
+                changes.priorAccounts[$0] == nil && !currentlyRegistered($0)
+            })
+            var priorModelIDs = Set<String>()
+            let matches = present.isSubset(of: catalog) && absent.intersection(catalog).allSatisfy { model in
+                if currentlyRegistered(model) { return true }
+                guard changes.priorAccounts[model]?.isEmpty == false else { return false }
+                priorModelIDs.insert(model)
+                return true
+            }
+            return Observation(changes: changes, matches: matches,
+                               priorModelIDs: matches ? priorModelIDs : [], withdrawnPriorModelIDs: withdrawn)
+        }
+
+        /// 超时或回执记录失败只改变观察状态，保留每一条约束，供后续读取逐项查证。
+        func afterIncompleteObservation() -> Self {
+            Self(present: present, absent: absent, hasVisibleDelta: false,
+                 editedAccountID: editedAccountID, priorAccounts: priorAccounts)
+        }
+    }
 
     /// Decodes an OpenAI-compatible `/v1/models` response body.
     ///
@@ -194,6 +265,18 @@ nonisolated enum ModelCatalog {
         }
     }
 
+    /// 配置页应用和账号联动都可能从菜单撤下型号。仅在整页成功、每项都有可靠 ID 时，
+    /// 才能将目录中的缺席解释为下架。浏览仍可展示代理返回的第一页。
+    static func isCompleteForMenu(_ data: Data, entries: [ModelCatalogEntry]) -> Bool {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              json["error"] == nil,
+              entries.allSatisfy({ !$0.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+        else { return false }
+        guard let hasMore = json["has_more"] else { return true }
+        guard let flag = hasMore as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() else { return false }
+        return !flag.boolValue
+    }
+
     /// Prepares entries for display: deduplicated by ID (first occurrence wins,
     /// matching the proxy registry's own by-ID deduplication) and sorted by ID.
     static func displayEntries(_ entries: [ModelCatalogEntry]) -> [ModelCatalogEntry] {
@@ -203,16 +286,30 @@ nonisolated enum ModelCatalog {
             .sorted { $0.id.localizedCaseInsensitiveCompare($1.id) == .orderedAscending }
     }
 
-    /// 分组只采用接口归属字段，不按模型名称猜测提供商，也不解释请求路由。
-    /// 全目录先按 ID 去重；缺失归属独立成组，避免伪造默认提供商或漏掉条目。
+    /// 全目录先按实际 ID 去重；同一 ID 可出现在不同账号组。CPA 未证实的来源单列，
+    /// 其他端点继续使用原有目录归属，不把 owner 当作 CPA 账号。
     static func groups(_ entries: [ModelCatalogEntry]) -> [ModelCatalogGroup] {
-        let grouped = Dictionary(grouping: displayEntries(entries), by: \.displayOwner)
-        return grouped.map { ModelCatalogGroup(owner: $0.key, entries: $0.value) }
-            .sorted {
-                guard let left = $0.owner else { return false }
-                guard let right = $1.owner else { return true }
-                return left.localizedCaseInsensitiveCompare(right) == .orderedAscending
+        var accountEntries: [String: [ModelCatalogEntry]] = [:]
+        var accounts: [AvailableModel.AccountRegistration] = []
+        var ownerEntries: [String?: [ModelCatalogEntry]] = [:]
+        for entry in displayEntries(entries) {
+            if let registrations = entry.displaySource?.accounts, !registrations.isEmpty {
+                for account in AvailableModel.AccountRegistration.ordered(registrations) {
+                    accountEntries[account.id, default: []].append(entry)
+                    accounts.append(account)
+                }
+            } else {
+                let usesCPASources = entry.displaySource != nil || entry.sourceIssue != nil
+                ownerEntries[usesCPASources ? nil : entry.displayOwner, default: []].append(entry)
             }
+        }
+        let accountGroups = AvailableModel.AccountRegistration.ordered(accounts).map {
+            ModelCatalogGroup(owner: $0.platform, entries: accountEntries[$0.id, default: []], account: $0)
+        }
+        let owners = ownerEntries.keys.compactMap { $0 }.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        return accountGroups + (owners.map(Optional.some) + [nil]).compactMap { owner in
+            ownerEntries[owner].map { ModelCatalogGroup(owner: owner, entries: $0) }
+        }
     }
 
     /// Maps catalog entries onto the agent-setup model list.
@@ -229,17 +326,25 @@ nonisolated enum ModelCatalog {
                 provider: entry.owner ?? "openai",
                 isDefault: false,
                 displayPlatform: entry.displayOwner,
-                contextWindow: entry.contextWindow
+                displaySource: entry.displaySource,
+                contextWindow: entry.contextWindow,
+                sourceIssue: entry.sourceIssue
             )
         }
     }
 }
 
-/// 归属为可选字符串，标识保留 nil，防止真实归属值与“未提供”显示文案冲突。
+/// 账号与目录归属使用独立身份；名称相同的两个账号仍各自拥有分组及键盘焦点。
 nonisolated struct ModelCatalogGroup: Identifiable, Equatable, Sendable {
+    enum Identity: Hashable {
+        case account(String)
+        case owner(String?)
+    }
+
     let owner: String?
     let entries: [ModelCatalogEntry]
-    var id: String? { owner }
+    var account: AvailableModel.AccountRegistration? = nil
+    var id: Identity { account.map { .account($0.id) } ?? .owner(owner) }
 
     /// 默认每组最多三项；展开时返回该组完整条目，不受模型名称或归属值影响。
     func visibleEntries(expanded: Bool) -> [ModelCatalogEntry] {

@@ -37,6 +37,8 @@ final class AntigravityAccountSwitcher {
     
     var switchState: AccountSwitchState = .idle
     var currentActiveAccount: AntigravityActiveAccount?
+    /// 菜单和账号页共享同一个备份位置，跨异步等待期间不允许另一轮切换覆盖快照。
+    @ObservationIgnored private var isExecutingSwitch = false
     
     // MARK: - Errors
     
@@ -93,6 +95,9 @@ final class AntigravityAccountSwitcher {
     ///   - authFilePath: Path to the Antigravity auth file (e.g., ~/.cli-proxy-api/antigravity-user@gmail.com.json)
     ///   - shouldRestartIDE: Whether to restart the IDE after injection (only if it was running)
     func executeSwitch(authFilePath: String, shouldRestartIDE: Bool = true) async {
+        guard !isExecutingSwitch, !Task.isCancelled else { return }
+        isExecutingSwitch = true
+        defer { isExecutingSwitch = false }
         let url = URL(fileURLWithPath: (authFilePath as NSString).expandingTildeInPath)
         guard let data = try? Data(contentsOf: url),
               var authFile = try? JSONDecoder().decode(AntigravityAuthFile.self, from: data) else {
@@ -140,23 +145,18 @@ final class AntigravityAccountSwitcher {
             }
             _ = await processManager.terminateAllProcesses()
 
-            await databaseService.cleanupWALFiles()
-
+            // IDE 强退后，最新提交可能只存在于 WAL 中。等待退出并由 SQLite 读取完整视图。
             let settleDelay: UInt64 = wasIDERunning ? 500_000_000 : 200_000_000
-            try? await Task.sleep(nanoseconds: settleDelay)
-
-            // Check cancellation after IDE close
-            guard !Task.isCancelled else {
-                switchState = .idle
-                return
+            try await Task.sleep(nanoseconds: settleDelay)
+            guard !processManager.isRunning() else {
+                throw AntigravityProcessManager.ProcessError.terminationFailed
             }
 
             // Step 3: Create backup
             switchState = .switching(progress: .creatingBackup)
-            try await databaseService.createBackup()
-
-            // Check cancellation
-            guard !Task.isCancelled else {
+            let backup = try await databaseService.createBackup()
+            if Task.isCancelled {
+                await databaseService.removeBackup(backup)
                 switchState = .idle
                 return
             }
@@ -165,50 +165,21 @@ final class AntigravityAccountSwitcher {
             switchState = .switching(progress: .injectingToken)
 
             let deviceProfile = await deviceManager.loadOrCreateProfile(forEmail: authFile.email)
-            do {
-                try await deviceManager.writeProfileToStorage(deviceProfile)
-                try await databaseService.syncServiceMachineId(deviceProfile.devDeviceId)
-            } catch {
-                Log.warning("Device profile injection failed (non-fatal): \(error)")
-            }
-
-            // Check cancellation
             guard !Task.isCancelled else {
+                // 尚未修改数据库，取消时无须回滚，也不遗留新的账号数据副本。
+                await databaseService.removeBackup(backup)
                 switchState = .idle
                 return
             }
-
-            // Step 5: Inject token (version-aware)
-            let expiry: Int64
-            // 与过期检测保持一致，不能把包含小数秒的真实时间替换为推测的一小时。
-            if let expiryDate = authFile.expiryDate {
-                expiry = Int64(expiryDate.timeIntervalSince1970)
-            } else {
-                expiry = Int64(Date().timeIntervalSince1970) + 3600
+            try await Self.applySwitch(
+                database: databaseService, backup: backup, devices: deviceManager,
+                profile: deviceProfile, auth: authFile, format: versionFormat
+            ) {
+                if wasIDERunning && shouldRestartIDE {
+                    switchState = .switching(progress: .restartingIDE)
+                    try await processManager.launch()
+                }
             }
-
-            try await databaseService.injectToken(
-                accessToken: authFile.accessToken,
-                refreshToken: authFile.refreshToken ?? "",
-                expiry: expiry,
-                email: authFile.email,
-                versionFormat: versionFormat
-            )
-
-            // Check cancellation
-            guard !Task.isCancelled else {
-                switchState = .idle
-                return
-            }
-
-            // Step 6: Restart IDE if it was running
-            if wasIDERunning && shouldRestartIDE {
-                switchState = .switching(progress: .restartingIDE)
-                try await processManager.launch()
-            }
-
-            // Step 7: Clean up
-            await databaseService.removeBackup()
 
             currentActiveAccount = AntigravityActiveAccount(
                 email: authFile.email,
@@ -222,18 +193,51 @@ final class AntigravityAccountSwitcher {
             switchState = .success(accountId: accountId)
             
         } catch {
-            if await databaseService.backupExists() {
-                do {
-                    try await databaseService.restoreFromBackup()
-                } catch {
-                    Log.error("Rollback failed: \(error)")
-                }
-            }
-            
-            switchState = .failed(message: error.localizedDescription)
+            switchState = error is CancellationError ? .idle : .failed(message: error.localizedDescription)
         }
     }
     
+    /// 由持有切换互斥的入口传入本轮快照。重启成功即交还 IDE 文件所有权，
+    /// 之后即使上层取消也不能再回写已经由 IDE 接管的状态。
+    static func applySwitch(
+        database: AntigravityDatabaseService, backup: AntigravityDatabaseService.Backup,
+        devices: AntigravityDeviceManager, profile: AntigravityDeviceManager.DeviceProfile,
+        auth: AntigravityAuthFile, format: AntigravityVersionDetector.VersionFormat,
+        restart: () async throws -> Void
+    ) async throws {
+        var storageChange: AntigravityDeviceManager.StorageChange?
+        var databaseCommitted = false
+        do {
+            try Task.checkCancellation()
+            storageChange = try await devices.writeProfileToStorage(profile, at: backup.storageFile)
+            let expiry = auth.expiryDate ?? Date().addingTimeInterval(3600)
+            try await database.injectToken(
+                into: backup, machineId: profile.devDeviceId,
+                accessToken: auth.accessToken, refreshToken: auth.refreshToken ?? "",
+                expiry: Int64(expiry.timeIntervalSince1970), email: auth.email, versionFormat: format
+            )
+            databaseCommitted = true
+            try Task.checkCancellation()
+            try await restart()
+        } catch {
+            // SQLite 提交前的异常已由其内部事务撤销。提交后若重启失败，两边必须独立
+            // 尝试恢复，不能因其中一步失败而跳过另一边，恢复失败时保留本轮数据库备份。
+            var restoreFailure: Error?
+            if databaseCommitted {
+                do { try await database.restoreFromBackup(backup) }
+                catch { restoreFailure = error }
+            }
+            if let storageChange {
+                do { try await devices.restoreStorage(storageChange) }
+                catch { restoreFailure = restoreFailure ?? AntigravityDatabaseService.DatabaseError.restoreFailed(error) }
+            }
+            if let restoreFailure { throw restoreFailure }
+            await database.removeBackup(backup)
+            throw error
+        }
+        await database.removeBackup(backup)
+    }
+
     /// Execute switch using account email to find the auth file
     func executeSwitchForEmail(_ email: String, authDir: String = "~/.cli-proxy-api") async {
         let expandedPath = NSString(string: authDir).expandingTildeInPath

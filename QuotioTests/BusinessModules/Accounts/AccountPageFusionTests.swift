@@ -171,6 +171,27 @@ final class AccountPageFusionTests: XCTestCase {
         XCTAssertEqual(vm.currentPage, .agents)
     }
 
+    func testTooltipDismissalTracksOnlyTheCurrentHostWindow() throws {
+        // 换宿主后，旧窗口的事件不能关闭当前气泡。当前窗口的通知须同步生效。
+        let windows = (0..<2).map { _ in
+            NSWindow(contentRect: NSRect(x: 100, y: 100, width: 160, height: 80),
+                     styleMask: .borderless, backing: .buffered, defer: false)
+        }
+        let tooltip = TooltipWindow.shared
+        defer {
+            tooltip.hide()
+            windows.forEach { $0.orderOut(nil) }
+        }
+        for window in windows {
+            window.orderFront(nil)
+            tooltip.show(text: "提示", near: try XCTUnwrap(window.contentView))
+        }
+        NotificationCenter.default.post(name: NSWindow.didMoveNotification, object: windows[0])
+        XCTAssertTrue(tooltip.isVisible)
+        NotificationCenter.default.post(name: NSWindow.didResizeNotification, object: windows[1])
+        XCTAssertFalse(tooltip.isVisible)
+    }
+
     func testTooltipsSupportDetachedViewsAndEmptyText() {
         // 验证 TooltipWindow show 和 hide 在各种视图状态下保持安全稳定
         let dummyView = NSView(frame: NSRect(x: 0, y: 0, width: 20, height: 20))

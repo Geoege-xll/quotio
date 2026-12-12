@@ -213,7 +213,7 @@ private struct NotInstalledAgentCard: View {
             QuotioCircularIconButton(
                 systemImage: "arrow.down.circle",
                 tint: .blue,
-                tooltip: String(format: "安装 %@".localized(), agent.displayName)
+                tooltip: String(format: "agents.install.title".localized(), agent.displayName)
             ) {
                 Task {
                     await viewModel?.installAgent(agent)

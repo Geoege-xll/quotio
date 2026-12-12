@@ -17,11 +17,18 @@ final class ClaudeCLIRequestCompatibilityTests: XCTestCase {
         let service = AgentConfigurationService(homeDirectory: root)
         let gemini = "gemini-3.8-flash-high", gpt = "gpt-6.1-sol"
         let settings = root.appendingPathComponent(".claude/settings.json")
-        let menu: [String: Any] = ["options": [["model": "opus", "label": "Opus", "description": "codex/" + gpt]]]
-        try JSONSerialization.data(withJSONObject: ["modelPicker": menu]).write(to: settings)
-        var value = AgentConfiguration(agent: .claudeCode, proxyURL: gateway.url + "/v1", apiKey: "fixture-only-key")
-        value.claudeCatalogManaged = true
-        value.modelSlots = [.opus: gemini, .sonnet: gpt, .haiku: gemini]
+        let menu: [String: Any] = ["replaceBuiltInOptions": true,
+            "options": [["model": "opus", "label": "Saved Opus", "description": "codex/" + gpt]]]
+        let key = "fixture-only-key"
+        let storage: [String: Any] = ["modelPicker": menu, "env": [
+            "ANTHROPIC_BASE_URL": gateway.url, "ANTHROPIC_AUTH_TOKEN": key, "ANTHROPIC_DEFAULT_OPUS_MODEL": gpt
+        ]]
+        let owned = ClaudeCatalogOwnership.recording(in: storage,
+            source: ClaudeConfigurationPlan.sourceID(url: gateway.url + "/v1", key: key))
+        try JSONSerialization.data(withJSONObject: owned).write(to: settings)
+        var value = AgentConfiguration(agent: .claudeCode, proxyURL: gateway.url + "/v1", apiKey: key)
+        value.claudeWrites = [.role(.opus)]
+        value.modelSlots = [.opus: gemini]
         value.claudeModel1M = [.opus: true]
         let directory = [AvailableModel(id: gemini, name: gemini, provider: "fixture", isDefault: false, displayPlatform: "antigravity"),
                          AvailableModel(id: gpt, name: gpt, provider: "fixture", isDefault: false, displayPlatform: "codex")]
@@ -30,7 +37,12 @@ final class ClaudeCLIRequestCompatibilityTests: XCTestCase {
         XCTAssertTrue(generated.success, generated.error ?? "")
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: settings)) as? [String: Any])
         let rows = try XCTUnwrap((object["modelPicker"] as? [String: Any])?["options"] as? [[String: Any]])
-        XCTAssertEqual(rows.first { $0["model"] as? String == "opus" }?["description"] as? String, "antigravity/" + gemini + "[1m]")
+        let description = "antigravity/" + gemini + "[1m]"
+        let env = try XCTUnwrap(object["env"] as? [String: String])
+        XCTAssertEqual(env["ANTHROPIC_DEFAULT_OPUS_MODEL_DESCRIPTION"], description)
+        let role = rows.first { $0["model"] as? String == "opus" }
+        XCTAssertEqual(role?["description"] as? String, description)
+        XCTAssertEqual(role?["label"] as? String, "Saved Opus")
         let output = try runCLI(executable: executable, settings: settings, root: root, model: "opus", gatewayURL: gateway.url, index: 50)
         XCTAssertEqual(output.status, 0, String(output.text.prefix(1200)))
         XCTAssertFalse(gateway.requests.isEmpty)

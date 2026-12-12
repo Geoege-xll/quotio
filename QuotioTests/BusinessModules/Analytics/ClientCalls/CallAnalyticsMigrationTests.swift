@@ -405,6 +405,39 @@ final class CallAnalyticsMigrationTests: XCTestCase {
     }
 
     /// 旧版只有 cleared_at：读取不迁移，首次清理在原事务中升级同一行，且时间相同也会拒绝旧扫描。
+    func testRejectedEarlierResetCannotReopenHistoryAfterRescanOrRestart() async throws {
+        let home = try temporaryHome()
+        let url = AnalyticsDatabase.defaultURL(homeDirectory: home.path)
+        var old = claudeCall(id: "old", name: "old")
+        old["timestamp"] = "1970-01-01T00:03:10Z"
+        let path = ".claude/projects/p/session.jsonl"
+        try writeLines([old], path: path, home: home)
+        let engine = CallAnalyticsEngine(homeDirectory: home.path, environment: [:])
+        let before = try await engine.refresh()
+        XCTAssertEqual(before.totalCalls, 1)
+        _ = try await StorageMaintenanceStore(databaseURL: url, callResetClock: { Date(timeIntervalSince1970: 200) })
+            .clearStatistics([.callAnalytics])
+        let cleared = try await engine.refresh()
+        XCTAssertEqual(cleared.totalCalls, 0)
+        do {
+            _ = try await StorageMaintenanceStore(databaseURL: url, callResetClock: { Date(timeIntervalSince1970: 150) })
+                .clearStatistics([.callAnalytics])
+            XCTFail("不能把 190 的旧调用重新纳入统计范围")
+        } catch CallAnalyticsResetBoundary.Failure.clockMovedBackward {}
+        let database = AnalyticsDatabase(url: url)
+        // 清掉合成库的检查点，确保实际执行重扫，避免缓存的零掩盖旧记录回流。
+        try database.execute("DELETE FROM call_scan_checkpoint")
+        let rescanned = try await engine.refresh()
+        XCTAssertEqual(rescanned.totalCalls, 0)
+        XCTAssertEqual(rescanned.sources.first { $0.source == .claude }?.filesScanned, 1)
+        var recent = claudeCall(id: "new", name: "new")
+        recent["timestamp"] = "1970-01-01T00:03:21Z"
+        try writeLines([old, recent], path: path, home: home)
+        let reopened = try await CallAnalyticsEngine(homeDirectory: home.path, environment: [:]).refresh()
+        XCTAssertEqual(reopened.entries.map(\.name), ["new"])
+        XCTAssertEqual(reopened.totalCalls, 1)
+    }
+
     func testTimestampOnlyResetRetainsCutoffUntilNextClear() async throws {
         let home = try temporaryHome()
         let url = AnalyticsDatabase.defaultURL(homeDirectory: home.path)
@@ -421,6 +454,12 @@ final class CallAnalyticsMigrationTests: XCTestCase {
         let archive = CallAnalyticsArchiveStore(homeDirectory: home.path)
         let legacy = try XCTUnwrap(archive.lastReset())
         XCTAssertEqual(legacy.clearedAt, cutoff)
+        do {
+            _ = try await StorageMaintenanceStore(databaseURL: url, callResetClock: { Date(timeIntervalSince1970: 150) })
+                .clearStatistics([.callAnalytics])
+            XCTFail("旧表也不能降低清零时间")
+        } catch CallAnalyticsResetBoundary.Failure.clockMovedBackward {}
+        XCTAssertEqual(try archive.lastReset(), legacy)
         let scan = try await CallAnalyticsEngine(homeDirectory: home.path, environment: [:]).refresh()
         XCTAssertEqual(scan.entries.map(\.name), ["new"])
         XCTAssertNil(try database.scalarInt("SELECT 1 FROM pragma_table_info('call_analytics_reset') WHERE name='generation'"))

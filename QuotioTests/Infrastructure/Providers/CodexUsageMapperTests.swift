@@ -6,6 +6,58 @@ final class CodexUsageMapperTests: XCTestCase {
         try CodexUsageMapper.map(data: Data(json.utf8))
     }
 
+    /// 用本机时区的固定中午构造窗口，首尾两天都应计入，缺失日期不从更早的记录补齐。
+    func testProfileUsesThirtyCalendarDaysAndDeduplicatesDailyTotals() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .current
+        let now = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 4, day: 1, hour: 12)))
+        let response = try CodexProfileAnalyticsResponse(data: Data("""
+        {"stats":{"daily_usage_buckets":[
+            {"date":"2026-04-01","tokens":11},{"date":"2026-04-01T09:00:00Z","tokens":"11"},
+            {"date":"2026-03-31","input_tokens":3,"output_tokens":4},
+            {"date":"2026-03-03","tokens":5},{"date":"2026-03-02","tokens":100},
+            {"date":"2026-04-02","tokens":200}
+        ]}}
+        """.utf8))
+        let report = try XCTUnwrap(CodexProfileAnalyticsFetcher.analytics(from: response, now: now))
+        XCTAssertEqual(report.rows.first { $0.id == "today" }?.value, "11 tokens")
+        XCTAssertEqual(report.rows.first { $0.id == "yesterday" }?.value, "7 tokens")
+        XCTAssertEqual(report.rows.first { $0.id == "last-30-days" }?.value, "23 tokens")
+        XCTAssertEqual(report.trend.filter { $0.date == "2026-04-01" }.count, 1)
+        XCTAssertTrue(report.trend.contains { $0.date == "2026-03-02" })
+    }
+
+    func testProfileHandlesConflictingDatesAndCounterOverflowWithoutLosingOtherDays() throws {
+        let now = try XCTUnwrap(Calendar(identifier: .gregorian).date(from: DateComponents(year: 2026, month: 4, day: 1, hour: 12)))
+        for yesterday in [#"[{"date":"2026-03-31","tokens":1},{"date":"2026-03-31","tokens":2}]"#,
+                          #"[{"date":"2026-03-31","tokens":"9223372036854775807"}]"#] {
+            let buckets = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(yesterday.utf8)) as? [[String: Any]])
+            let response = CodexProfileAnalyticsResponse(json: ["stats": [
+                "lifetime_tokens": "NaN", "peak_daily_tokens": "1e90", "current_streak_days": true,
+                "daily_usage_buckets": buckets + [
+                    ["date": "2026-04-01", "tokens": "9.0"],
+                    ["date": "2026-03-15", "input_tokens": Int.max, "output_tokens": 1]
+                ]
+            ]])
+            let report = try XCTUnwrap(CodexProfileAnalyticsFetcher.analytics(from: response, now: now))
+            XCTAssertEqual(report.rows.first { $0.id == "today" }?.value, "9 tokens")
+            XCTAssertEqual(report.rows.first { $0.id == "last-30-days" }?.isAvailable, false)
+            XCTAssertFalse(report.trend.contains { $0.date == "2026-03-15" })
+            XCTAssertNil(response.stats?.lifetimeTokens)
+            XCTAssertNil(response.stats?.peakDailyTokens)
+            XCTAssertNil(response.stats?.currentStreakDays)
+        }
+    }
+
+    func testUnrepresentableCreditsDoNotDiscardUsableQuota() throws {
+        let quota = try map("""
+        {"rate_limit":{"primary_window":{"used_percent":25,"limit_window_seconds":18000}},
+         "credits":{"balance":"1e90"},"rate_limit_reset_credits":{"available_count":"Infinity"}}
+        """)
+        XCTAssertEqual(quota.models.first?.percentage, 75)
+        XCTAssertNil(quota.analytics)
+    }
+
     /// Exact payload from issue #356: a Codex free account exposing only a
     /// weekly window in `primary_window` must produce a single Weekly bucket,
     /// not a Session bucket, and no fabricated second bucket.

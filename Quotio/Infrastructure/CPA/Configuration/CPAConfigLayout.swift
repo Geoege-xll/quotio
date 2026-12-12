@@ -31,6 +31,20 @@ nonisolated enum CPAConfigLayout {
         return legacyRootFields.isDisjoint(with: Set(root.keys))
     }
 
+    /// 混合配置优先写入 v8 的管理段。只有不存在该段时才允许使用旧版管理段；
+    /// 注释、服务商或客户端的同名字段均不能作为候选，未知结构交给调用方报告失败。
+    static func updatingManagementKey(_ yaml: String, value: String) throws -> String {
+        guard let root = try Yams.load(yaml: yaml) as? [String: Any] else { throw EditError.invalidConfig }
+        let section = root["management"] != nil ? "management" : "remote-management"
+        guard let management = root[section] as? [String: Any],
+              management["secret-key"] == nil || management["secret-key"] is String
+                  || management["secret-key"] is NSNull else { throw EditError.invalidPath }
+        let updated = try editing(yaml, root: root, path: [section, "secret-key"], value: value)
+        guard let written = updated.root[section] as? [String: Any],
+              written["secret-key"] as? String == value else { throw EditError.invalidPath }
+        return updated.text
+    }
+
     /// 寻找 YAML 行尾注释；引号内的 `#` 是值的一部分，不能当注释截取。
     private static func trailingComment(in line: String) -> String {
         var quote: Character?
@@ -84,6 +98,12 @@ nonisolated enum CPAConfigLayout {
         guard !path.isEmpty, let root = try Yams.load(yaml: yaml) as? [String: Any] else {
             throw EditError.invalidConfig
         }
+        return try editing(yaml, root: root, path: path, value: value).text
+    }
+
+    /// 复用定位段落时已经解析的映射，并返回校验后的结构，便于管理字段在写盘前核对实际值。
+    private static func editing(_ yaml: String, root: [String: Any], path: [String], value: Any) throws
+        -> (text: String, root: [String: Any]) {
         var current: Any = root
         for key in path {
             guard let mapping = current as? [String: Any] else { throw EditError.invalidPath }
@@ -91,7 +111,7 @@ nonisolated enum CPAConfigLayout {
             current = next
         }
         if !(current is NSNull),
-           try Yams.dump(object: current) == Yams.dump(object: value) { return yaml }
+           try Yams.dump(object: current) == Yams.dump(object: value) { return (yaml, root) }
 
         // JSON 的字符串转义和数组形式同时是合法 YAML 标量/流列表，避免手工拼接引号与反斜线。
         let encoded = try JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed])
@@ -162,7 +182,7 @@ nonisolated enum CPAConfigLayout {
             }
         }
         let result = lines.joined(separator: "\n")
-        guard (try Yams.load(yaml: result)) is [String: Any] else { throw EditError.invalidConfig }
-        return result
+        guard let parsed = try Yams.load(yaml: result) as? [String: Any] else { throw EditError.invalidConfig }
+        return (result, parsed)
     }
 }

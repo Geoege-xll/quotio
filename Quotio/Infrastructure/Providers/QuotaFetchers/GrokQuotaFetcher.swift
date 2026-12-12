@@ -129,7 +129,9 @@ nonisolated enum GrokQuotaMapper {
     }
 
     private static func formatUnits(_ value: Double) -> String {
-        value.rounded() == value ? String(Int(value)) : String(value)
+        // 大整数也可能超出本机 Int 范围，此时保留原数值的浮点表示。
+        if let integer = Int(exactly: value) { return String(integer) }
+        return String(value)
     }
 
     private static func trimmed(_ value: String?) -> String? {

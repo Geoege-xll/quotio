@@ -18,6 +18,8 @@ final class AgentSetupViewModel {
     private let shellManager: ShellProfileManager
     /// 检测结果仍由本 VM 提交，默认复用原检测 actor；只读注入让原生弹窗回归不扫描真实客户端。
     private let detectAgentStatuses: @Sendable (Bool) async -> [AgentStatus]
+    /// 页面初读和安装后的强制检测可能重叠。只有最近一次刷新可以提交状态及结束加载。
+    @ObservationIgnored private var statusRefreshID: UUID?
     private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "Quotio", category: "AgentSetup")
 
     var agentStatuses: [AgentStatus] = []
@@ -39,7 +41,7 @@ final class AgentSetupViewModel {
     private var modelLoadAttempt: (agent: CLIAgent?, url: String?, key: String?)?
     var modelLoadMessage: String? {
         switch modelCatalogStatus {
-        case .empty, .failed: modelCatalogStatus.messageKey?.localized()
+        case .empty, .failed, .timedOut: modelCatalogStatus.messageKey?.localized()
         case .unconfirmed where modelLoadMessageKey == "agents.models.accountsChanged": modelLoadMessageKey?.localized()
         default: nil
         }
@@ -55,6 +57,7 @@ final class AgentSetupViewModel {
             return .unconfirmed
         }
         if isFetchingModels { return .loading }
+        if modelLoadMessageKey == "agents.models.requestTimedOut" { return .timedOut }
         return modelLoadMessageKey == "agents.models.failed" ? .failed : .unconfirmed
     }
     /// 原 ViewModel 持有请求世代；不创建第二个任务宿主。关闭、重开和并行刷新都会使旧结果失效。
@@ -71,8 +74,11 @@ final class AgentSetupViewModel {
     /// 原始注册证据与筛选候选仍归同一宿主，不创建任务；换连接后，旧证据不能用于迁移模型。
     private var loadedModelSource: (sessionID: UUID, agent: CLIAgent?, url: String, key: String,
                                     gatewayAPIKey: String?, runtimeSession: UUID?, authenticated: Bool,
-                                    catalog: [AvailableModel])?
-    private let fetchModels: @Sendable (String, String, Bool) async throws -> AgentModelCatalogService.Selection
+                                    catalog: [AvailableModel], priorProviderModelIDs: Set<String>)?
+    private nonisolated enum ClientCatalogRead: Sendable {
+        case browse, verifyCredential, verifyCompleteMenu
+    }
+    private let fetchModels: @Sendable (String, String, ClientCatalogRead) async throws -> AgentModelCatalogService.Selection
     private let fetchClaudeModels: @Sendable (String, String, String?) async throws -> AgentModelCatalogService.Selection
     /// 曾验证的选择不随刷新失败或缺席被降级成手填，直到用户重新选择该字段。
     private var confirmedClaudeWrites: [ClaudeConfigurationWrite: String] = [:]
@@ -88,10 +94,11 @@ final class AgentSetupViewModel {
     private let probeConnection: @Sendable (String, String) async -> ConnectionTestResult
     /// 对外保留既有五参数注入；内部统一冻结 Shell，与配置模式、存储方式一起传给同一生成事务。
     /// 不在生成途中重新读取 detectedShell，避免 JSON 与后续 Profile 分别采用不同的终端语法。
-    private let generateConfiguration: @Sendable (CLIAgent, AgentConfiguration, ConfigurationMode, ConfigStorageOption, [AvailableModel], ShellType) async throws -> AgentConfigResult
+    private let generateConfiguration: @Sendable (CLIAgent, AgentConfiguration, ConfigurationMode, ConfigStorageOption, [AvailableModel], ShellType, AgentConfigurationService.PreparedClaudeMenu?) async throws -> AgentConfigResult
 
     var currentConfiguration: AgentConfiguration? {
         didSet {
+            if isConfiguring, currentConfiguration != oldValue { managedCatalogAuthorization?.invalidate() }
             guard currentConfiguration?.claudeWrites != nil,
                   oldValue?.proxyURL != currentConfiguration?.proxyURL || oldValue?.apiKey != currentConfiguration?.apiKey
                     || oldValue?.claudeGatewayAPIKey != currentConfiguration?.claudeGatewayAPIKey
@@ -113,6 +120,9 @@ final class AgentSetupViewModel {
               source.gatewayAPIKey == config.claudeGatewayAPIKey else { return false }
         if config.claudeWrites != nil { return source.runtimeSession == claudeRuntimeSession(for: config) }
         guard let runtime = source.runtimeSession else { return true }
+        if (source.agent == .claudeCode || source.agent == .codexCLI) && isCPAModelServiceURL(config.proxyURL) {
+            return proxyManager?.runtimeSessionID == runtime
+        }
         guard let endpoint = ModelCatalogClient.modelsURL(baseURL: config.proxyURL) else { return false }
         return proxyManager?.isCurrentLocalCatalog(endpoint, session: runtime) == true
     }
@@ -174,30 +184,34 @@ final class AgentSetupViewModel {
         self.shellManager = shellManager
         self.detectAgentStatuses = detectAgentStatuses ?? { await detector.detectAllAgents(forceRefresh: $0) }
         // 保留原注入签名供既有离线用例使用；生产一次读取同时获得目录证据和筛选候选。
-        self.fetchModels = { url, key, verifiesCredential in
+        self.fetchModels = { url, key, read in
             if let fetchModelSelection { return try await fetchModelSelection(url, key) }
             if let fetchModels {
                 let models = try await fetchModels(url, key)
                 return .init(catalog: models, candidates: models)
             }
+            if read == .verifyCompleteMenu {
+                return try await AgentModelCatalogService.fetchCPAClaudeMenuSelection(baseURL: url, token: key)
+            }
             return try await AgentModelCatalogService.fetchModelSelection(proxyURL: url, apiKey: key,
-                                                                           verifiesCredential: verifiesCredential)
+                                                                           verifiesCredential: read == .verifyCredential)
         }
         let genericFetch = self.fetchModels
         self.fetchClaudeModels = fetchClaudeModelSelection ?? { url, token, apiKey in
-            if fetchModels != nil || fetchModelSelection != nil { return try await genericFetch(url, token, false) }
+            if fetchModels != nil || fetchModelSelection != nil { return try await genericFetch(url, token, .browse) }
             return try await AgentModelCatalogService.fetchClaudeGatewaySelection(baseURL: url, token: token, apiKey: apiKey)
         }
         self.configurationEndpoint = configurationEndpoint
         // 只读／执行依赖默认仍复用原 actor 与检测器；注入仅用于显式挂起迟到响应的离线验证。
         self.readConfiguration = readConfiguration ?? { await configurationService.readConfiguration(agent: $0) }
         self.probeConnection = probeConnection
-        self.generateConfiguration = { agent, config, mode, storage, models, shell in
+        self.generateConfiguration = { agent, config, mode, storage, models, shell, preparedClaudeMenu in
             if let generateConfiguration {
                 return try await generateConfiguration(agent, config, mode, storage, models)
             }
             return try await configurationService.generateConfiguration(agent: agent, config: config, mode: mode,
-                storageOption: storage, detectionService: detector, availableModels: models, shell: shell)
+                storageOption: storage, detectionService: detector, availableModels: models, shell: shell,
+                preparedClaudeMenu: preparedClaudeMenu)
         }
         self.launchCommand = launchCommand
     }
@@ -208,11 +222,22 @@ final class AgentSetupViewModel {
     }
 
     func refreshAgentStatuses(forceRefresh: Bool = false) async {
+        let refreshID = UUID()
+        statusRefreshID = refreshID
         isLoading = true
-        defer { isLoading = false }
-
-        agentStatuses = await detectAgentStatuses(forceRefresh)
-        detectedShell = await shellManager.detectShell()
+        defer {
+            if statusRefreshID == refreshID {
+                statusRefreshID = nil
+                isLoading = false
+            }
+        }
+        let statuses = await detectAgentStatuses(forceRefresh)
+        guard statusRefreshID == refreshID, !Task.isCancelled else { return }
+        let shell = await shellManager.detectShell()
+        // 两次异步读取都可能让出主线程，完成最后一次校验后再一次性更新，防止新旧结果混用。
+        guard statusRefreshID == refreshID, !Task.isCancelled else { return }
+        agentStatuses = statuses
+        detectedShell = shell
     }
 
     func status(for agent: CLIAgent) -> AgentStatus? {
@@ -321,12 +346,11 @@ final class AgentSetupViewModel {
         
         // Update current configuration with saved model slots
         if agent == .claudeCode {
-            // 回填必须同时恢复服务来源和对应凭据。当前 CPA 的新客户端 key 可继续使用；
-            // 外部／旧 CPA 地址则只使用该来源自己的 key，不能把本机 CPA 的认证发送给其他服务。
+            // 回填同时恢复服务来源和对应凭据。同一 CPA 地址也可能对应不同账号的权限，
+            // 因此验证目录时必须使用所保存的认证，不能从入口借用另一个客户端的密钥。
             if saved.isProxyConfigured, let baseURL = saved.baseURL, !baseURL.isEmpty {
                 let savedURL = ClaudeConfigurationSource.modelAPIBaseURL(baseURL)
                 currentConfiguration?.proxyURL = savedURL
-                // 探测和写入必须指向磁盘连接实际使用的认证；不代换成碰巧同源的账户密钥。
                 currentConfiguration?.apiKey = saved.apiKey ?? ""
                 currentConfiguration?.claudeGatewayAPIKey = saved.claudeGatewayAPIKey
                 currentConfiguration?.claudeHasExternalAuthentication = saved.claudeHasExternalAuthentication
@@ -895,6 +919,13 @@ final class AgentSetupViewModel {
         defer { if ownsOperation() { isConfiguring = false } }
 
         var rollback: ClaudeConfigurationRollback?
+        var preparedMenu: AgentConfigurationService.PreparedClaudeMenu?
+        defer {
+            if let authorization = preparedMenu?.authorization {
+                authorization.invalidate()
+                if managedCatalogAuthorization === authorization { managedCatalogAuthorization = nil }
+            }
+        }
         do {
             if mode == .automatic, agent == .claudeCode, let writes = config.claudeWrites, config.setupMode == .proxy {
                 let catalogIDs = Set(models.map(\.id))
@@ -919,8 +950,16 @@ final class AgentSetupViewModel {
                 }
                 let checksMenu = writes.contains(.menu)
                 let expectedMenu = reviewedClaudeMenu
-                if !dependencies.isEmpty || checksMenu || writes.contains(.connection) {
-                    let loaded = await loadModels(forceRefresh: true, sessionID: sessionID)
+                if !checksMenu, !writes.contains(.connection), savedConfig?.isProxyConfigured == true,
+                   usesCPAModelService, !config.claudeHasExternalAuthentication,
+                   let source = ClaudePublishedMenu.source(url: config.proxyURL, token: config.apiKey,
+                                                          apiKey: config.claudeGatewayAPIKey) {
+                    preparedMenu = try await configurationService.prepareClaudeMenuSynchronization(source: source)
+                    guard ownsOperation(), !Task.isCancelled, currentConfiguration == draft else { return }
+                }
+                if !dependencies.isEmpty || checksMenu || writes.contains(.connection) || preparedMenu != nil {
+                    let loaded = await loadModels(forceRefresh: true, sessionID: sessionID,
+                                                  forClaudeMenuSync: preparedMenu != nil)
                     guard ownsOperation(), !Task.isCancelled, currentConfiguration == draft else { return }
                     guard loaded, hasCurrentModelSource else {
                         errorMessage = "agents.claude.scoped.gatewayUnverified".localized(); return
@@ -936,6 +975,19 @@ final class AgentSetupViewModel {
                        !hasVerifiedClaudeGateway || (try? config.scopedClaudeMenu(from: claudeCompatibilityModels)) != expectedMenu {
                         errorMessage = "agents.claude.scoped.menuChanged".localized(); return
                     }
+                    if let preparedMenu {
+                        guard hasVerifiedClaudeGateway, usesCPAModelService,
+                              loadedModelSource?.priorProviderModelIDs.isEmpty == true else {
+                            errorMessage = "agents.claude.scoped.gatewayUnverified".localized()
+                            return
+                        }
+                        guard !ClaudePublishedMenu.rows(from: claudeCompatibilityModels).isEmpty else {
+                            errorMessage = "agents.models.empty".localized()
+                            return
+                        }
+                        // 重验后才把许可交给原世代。账号变更、会话结束或草稿改变可撤销已排队的写入。
+                        managedCatalogAuthorization = preparedMenu.authorization
+                    }
                 }
             } else if agent == .claudeCode, config.claudeCatalogManaged, config.setupMode == .proxy {
                 let previous = Set(models.map(\.id))
@@ -948,9 +1000,10 @@ final class AgentSetupViewModel {
                     errorMessage = "agents.catalog.changed".localized(); return
                 }
             }
-            let currentModels = agent == .claudeCode && config.claudeCatalogManaged ? claudeCompatibilityModels : models
+            let currentModels = agent == .claudeCode && (config.claudeCatalogManaged || preparedMenu != nil)
+                ? claudeCompatibilityModels : models
             let result = try await generateConfiguration(agent, config, mode,
-                agent == .claudeCode ? storage : .jsonOnly, currentModels, shell)
+                agent == .claudeCode ? storage : .jsonOnly, currentModels, shell, preparedMenu)
             rollback = result.claudeRollback
             // 已授权的保存事务保持原文件→Shell→检测顺序；旧页面消失不把它改造成半途写入。
             // 页面结果与互斥的提交则必须再次核对会话，不能把旧事务结果显示在新表单。
@@ -1082,7 +1135,7 @@ final class AgentSetupViewModel {
             let models = agent == .claudeCode ? claudeCompatibilityModels : availableModels
             let shell = detectedShell
             let operation = ClaudeConfigurationOperation(mode: .manual, storage: configStorageOption)
-            let result = try await generateConfiguration(agent, config, operation.mode, operation.storage, models, shell)
+            let result = try await generateConfiguration(agent, config, operation.mode, operation.storage, models, shell, nil)
             guard !Task.isCancelled, isCurrentConfigurationSession(sessionID), currentConfiguration == draft,
                   !isLoadingConfiguration, selectedAgent == agent, detectedShell == shell,
                   (agent == .claudeCode ? claudeCompatibilityModels : availableModels) == models else { return nil }
@@ -1133,7 +1186,9 @@ final class AgentSetupViewModel {
     /// 每次显式读取当前服务实际暴露的目录，不注入内置型号；forceRefresh 保留原调用签名，
     /// 当前没有额外模型缓存，普通加载与手动刷新都发起真实请求。选择、槽位及凭据不随目录变更。
     @discardableResult
-    func loadModels(forceRefresh: Bool = false, sessionID expectedSessionID: UUID? = nil) async -> Bool {
+    func loadModels(forceRefresh: Bool = false, sessionID expectedSessionID: UUID? = nil,
+                    expecting changes: ModelCatalog.ExpectedRegistrationChanges? = nil,
+                    forClaudeMenuSync: Bool = false) async -> Bool {
         // 旧页面排队的 Task 可能尚未启动且从未被取消；先验所属页面，再碰新草稿或请求令牌。
         guard !Task.isCancelled, isCurrentConfigurationSession(expectedSessionID) else { return false }
         let sessionID = configurationSessionID
@@ -1156,20 +1211,37 @@ final class AgentSetupViewModel {
             return false
         }
         let requestedAgent = selectedAgent
-        // 来源补充仅限已确认同一 CPA 的 Claude 页面，外部服务不能借用本机管理客户端。
-        // 仍在原 loadModels 的结构化调用中完成，原世代覆盖目录和来源整轮提交。
-        let usesCPASource = requestedAgent == .claudeCode && usesCPAModelService
+        // 同一 CPA 的 Claude 和 Codex 共用普通客户端目录；外部服务不读取本机管理接口。
+        let usesCPASource = (requestedAgent == .claudeCode || requestedAgent == .codexCLI) && usesCPAModelService
         let sourceClient = usesCPASource ? quotaViewModel?.apiClient : nil
+        let configuredProviders = sourceClient == nil ? [] : quotaViewModel?.configuredQuotaProviders ?? []
+        let cpaSession = usesCPASource ? proxyManager?.runtimeSessionID : nil
         let isScopedClaude = requestedAgent == .claudeCode && config.claudeWrites != nil
         // 本机 CPA 普通 /v1/models 反映完整注册目录；Claude 请求头可能只得到 Claude 兼容子集。
-        // 仅在同一 CPA 且凭据语义一致时使用该目录；独立网关和双凭据连接仍沿用原读取。
+        // 同一 CPA 仅保存 Bearer，或 Bearer 与 x-api-key 完全相同时，普通目录覆盖同一认证权限。
+        // 凭据不等价时配置页仍可浏览 Claude 协议目录，但兼容子集不具备菜单删行资格。
         let usesCPAClientCatalog = usesCPASource && (config.claudeGatewayAPIKey?.isEmpty != false
             || config.claudeGatewayAPIKey == config.apiKey)
+        let policy = usesCPASource ? quotaViewModel?.providerCatalogReadPolicy(clientKey: config.apiKey) : nil
+        if case .waiting = policy {
+            // 观察期间包括首次打开和手动刷新；接受回执所属的流程会重读当前页面。
+            modelLoadGeneration = UUID()
+            availableModels = []
+            isFetchingModels = false
+            modelLoadMessageKey = "agents.models.accountsChanged"
+            return false
+        }
+        let expected: ModelCatalog.ExpectedRegistrationChanges?
+        switch policy {
+        case .checking(let current): expected = current
+        case .unconfirmed(let current, _): expected = current
+        default: expected = changes
+        }
         let modelsBaseURL = usesCPAClientCatalog
             ? ClaudeConfigurationSource.modelAPIBaseURL(config.proxyURL) : config.proxyURL
         let localCatalog = currentLocalCatalog(for: isScopedClaude
             ? ClaudeConfigurationSource.modelAPIBaseURL(config.proxyURL) : config.proxyURL)
-        let runtime = isScopedClaude ? claudeRuntimeSession(for: config) : localCatalog?.session
+        let runtime = usesCPASource ? cpaSession : localCatalog?.session
         let hasCredentials = !config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || (isScopedClaude && !(config.claudeGatewayAPIKey?.isEmpty ?? true))
         let generation = UUID()
@@ -1188,13 +1260,17 @@ final class AgentSetupViewModel {
             return current.proxyURL == config.proxyURL && current.apiKey == config.apiKey
                 && current.claudeGatewayAPIKey == config.claudeGatewayAPIKey
                 && (!isScopedClaude || runtime == claudeRuntimeSession(for: current))
-                && (!usesCPASource || sourceClient === quotaViewModel?.apiClient)
+                && (!usesCPASource || (sourceClient === quotaViewModel?.apiClient
+                    && cpaSession == proxyManager?.runtimeSessionID && isCPAModelServiceURL(current.proxyURL)))
                 && (localCatalog.map { proxyManager?.isCurrentLocalCatalog($0.endpoint, session: $0.session) == true } ?? true)
         }
 
         do {
             var selection: AgentModelCatalogService.Selection
             if isScopedClaude && config.claudeHasExternalAuthentication { throw URLError(.userAuthenticationRequired) }
+            if forClaudeMenuSync, !isScopedClaude || !usesCPAClientCatalog || !hasCredentials {
+                throw URLError(.userAuthenticationRequired)
+            }
             if !hasCredentials {
                 guard let localCatalog, let proxyManager else { throw URLError(.userAuthenticationRequired) }
                 try await proxyManager.confirmKeylessLocalCatalog(localCatalog.endpoint, session: localCatalog.session)
@@ -1203,39 +1279,61 @@ final class AgentSetupViewModel {
                     ? try await AgentModelCatalogService.fetchConfirmedKeylessClaudeBrowsingSelection(url: localCatalog.endpoint)
                     : try await AgentModelCatalogService.fetchConfirmedKeylessLocalSelection(url: localCatalog.endpoint)
             } else if usesCPAClientCatalog {
-                selection = try await fetchModels(modelsBaseURL, config.apiKey, true)
+                selection = try await fetchModels(modelsBaseURL, config.apiKey,
+                                                  forClaudeMenuSync ? .verifyCompleteMenu : .verifyCredential)
                 guard isCurrentRequest() else { return false }
-                if selection.catalog.contains(where: { $0.contextWindow == nil }),
+                if requestedAgent == .claudeCode, !forClaudeMenuSync,
+                   selection.catalog.contains(where: { $0.contextWindow == nil }),
                    let metadata = try? await fetchClaudeModels(config.proxyURL, config.apiKey, config.claudeGatewayAPIKey) {
                     selection = selection.fillingMissingContext(from: metadata)
                 }
             } else if isScopedClaude {
                 selection = try await fetchClaudeModels(config.proxyURL, config.apiKey, config.claudeGatewayAPIKey)
             } else {
-                selection = try await fetchModels(config.proxyURL, config.apiKey, false)
+                selection = try await fetchModels(config.proxyURL, config.apiKey, .browse)
             }
             guard isCurrentRequest() else { return false }
-            if let sourceClient {
-                do { selection = try await AgentModelSourceCatalog.enrich(selection, client: sourceClient) }
-                catch is CancellationError { throw CancellationError() }
-                catch {
-                    // 模型目录已成功时，辅助来源读取失败不伪造账号，也不把可用目录整体清空。
-                    // 统一展示规则会回退到明确的目录归属或“来源未标明”。
-                    logger.debug("[AgentSetupViewModel] CPA model source metadata unavailable")
+            var sources: AgentModelSourceCatalog.SourceSnapshot?
+            if let sourceClient, !selection.catalog.isEmpty {
+                sources = try await AgentModelSourceCatalog.readSources(client: sourceClient,
+                    configuredProviders: configuredProviders)
+            }
+            guard isCurrentRequest() else { return false }
+            // 管理来源有读失败或覆盖缺口时暂缓同一保存事务。它只辅助查证，不给单个缺失 ID 兜底。
+            if forClaudeMenuSync, let issue = sources?.issue {
+                throw URLError(issue == .timedOut ? .timedOut : .badServerResponse)
+            }
+            var priorProviderModelIDs: Set<String> = []
+            if usesCPAClientCatalog {
+                let ids = Set(selection.catalog.map(\.id))
+                let observation = quotaViewModel?.observeProviderCatalog(ids, sources: sources,
+                    policy: policy, expecting: expected, reader: .configuration) ?? expected?.observing(ids, sources: sources)
+                // 保留当前草稿与可重试提示，不把账号保存前的目录当成候选或保存证据。
+                if observation?.matches == false {
+                    modelLoadMessageKey = "agents.models.accountsChanged"
+                    return false
                 }
+                priorProviderModelIDs = observation?.priorModelIDs ?? []
             }
-            guard isCurrentRequest() else { return false }
+            if let sources {
+                selection = AgentModelSourceCatalog.projecting(selection, sources: sources,
+                    usedPriorAccounts: !priorProviderModelIDs.isEmpty)
+            } else if usesCPASource, sourceClient == nil {
+                selection = AgentModelSourceCatalog.projecting(selection, registrations: [], complete: false,
+                    includesAllRuntimeSources: false, sourceIssue: .partial)
+            }
             loadedModelSource = (sessionID, requestedAgent, config.proxyURL, config.apiKey, config.claudeGatewayAPIKey,
-                                 runtime, hasCredentials, selection.catalog)
-            availableModels = processModels(selection.candidates)
+                                 runtime, hasCredentials, selection.catalog, priorProviderModelIDs)
+            availableModels = processModels(usesCPAClientCatalog ? selection.catalog : selection.candidates)
             logger.debug("[AgentSetupViewModel] Loaded \(self.availableModels.count) models from current service")
             return true
         } catch {
             guard isCurrentRequest() else { return false }
             // 保留配置中的旧模型／角色与手填入口；失败不等价于服务提供了一组默认型号。
             if isScopedClaude { logger.error("[AgentSetupViewModel] Claude gateway directory is unverified") }
-            else { logger.error("[AgentSetupViewModel] Failed to load models: \(error.localizedDescription)") }
-            modelLoadMessageKey = "agents.models.failed"
+            else { logger.error("[AgentSetupViewModel] Failed to load models from current service") }
+            modelLoadMessageKey = (error as? URLError)?.code == .timedOut
+                ? "agents.models.requestTimedOut" : "agents.models.failed"
             return false
         }
     }
@@ -1354,6 +1452,27 @@ final class AgentSetupViewModel {
         if selectedAgent != nil { modelLoadMessageKey = "agents.models.accountsChanged" }
     }
 
+    /// 本机 CPA 的两个目录入口共用反证。仅移除曾借用写前证明的候选和原始目录，
+    /// 并推进在途读取的原世代；当前草稿、确认的槽位及独立网关不受影响。
+    func withdrawProviderModels(_ ids: Set<String>) {
+        guard selectedAgent == .claudeCode || selectedAgent == .codexCLI, usesCPAModelService,
+              let config = currentConfiguration,
+              config.claudeGatewayAPIKey?.isEmpty != false || config.claudeGatewayAPIKey == config.apiKey else { return }
+        if hasCurrentModelSource, var source = loadedModelSource {
+            let affected = source.priorProviderModelIDs.intersection(ids)
+            guard !affected.isEmpty else { return }
+            source.catalog.removeAll { affected.contains($0.id) }
+            source.priorProviderModelIDs.subtract(affected)
+            loadedModelSource = source.catalog.isEmpty ? nil : source
+            availableModels.removeAll { affected.contains($0.id) }
+        } else if !isFetchingModels {
+            return
+        }
+        modelLoadGeneration = UUID()
+        isFetchingModels = false
+        modelLoadMessageKey = "agents.models.accountsChanged"
+    }
+
     #if DEBUG
     /// 只读暴露已有许可供离线排队事务回归检查；不增加测试状态，不开放配置提交或私有 setter。
     func managedCatalogAuthorizationForTesting() -> ClaudeCatalogCommitAuthorization? { managedCatalogAuthorization }
@@ -1385,14 +1504,56 @@ final class AgentSetupViewModel {
     }
 
     @discardableResult
-    func reloadModelsAfterAccountChange(_ reload: AccountModelReload) async -> Bool {
+    func reloadModelsAfterAccountChange(_ reload: AccountModelReload,
+                                       expecting changes: ModelCatalog.ExpectedRegistrationChanges? = nil) async -> Bool {
         guard !Task.isCancelled, isCurrentConfigurationSession(reload.sessionID),
               modelLoadGeneration == reload.generation, selectedAgent == reload.agent,
               currentConfiguration?.proxyURL == reload.url, currentConfiguration?.apiKey == reload.key else { return false }
         // 用户已手动刷新、关闭重开或切换服务时不再追加读取，原 loadModels 仍负责完整的迟到响应校验。
-        return await loadModels(forceRefresh: true, sessionID: reload.sessionID)
+        return await loadModels(forceRefresh: true, sessionID: reload.sessionID, expecting: changes)
     }
 
+
+    /// 仅在本次刷新栈中传递授权，不缓存终端凭据。配置页打开、代理切换或下一次刷新
+    /// 都通过原 modelLoadGeneration 撤销同一许可，排队等候文件 actor 的旧写入也会失效。
+    struct PublishedMenuRefresh {
+        let clientKey: String
+        fileprivate let source: String
+        fileprivate let authorization: ClaudeCatalogCommitAuthorization
+    }
+
+    func beginPublishedMenuRefresh(baseURL: String) async -> PublishedMenuRefresh? {
+        guard selectedAgent == nil, !Task.isCancelled else { return nil }
+        let generation = UUID()
+        modelLoadGeneration = generation
+        guard let config = await configurationService.publishedClaudeMenuSource(serviceBaseURLs: [baseURL]),
+              modelLoadGeneration == generation, selectedAgent == nil, !Task.isCancelled,
+              !config.apiKey.isEmpty,
+              config.claudeGatewayAPIKey?.isEmpty != false || config.claudeGatewayAPIKey == config.apiKey,
+              let source = ClaudePublishedMenu.source(url: config.proxyURL, token: config.apiKey,
+                                                      apiKey: config.claudeGatewayAPIKey) else { return nil }
+        let authorization = ClaudeCatalogCommitAuthorization()
+        managedCatalogAuthorization = authorization
+        return PublishedMenuRefresh(clientKey: config.apiKey, source: source, authorization: authorization)
+    }
+
+    func endPublishedMenuRefresh(_ refresh: PublishedMenuRefresh) {
+        refresh.authorization.invalidate()
+        if managedCatalogAuthorization === refresh.authorization { managedCatalogAuthorization = nil }
+    }
+
+    /// 只对已发布的逐行凭证做增量合并。文件服务会重读磁盘并校验来源、用户修改和原始字节，
+    /// 不触发旧菜单迁移，也不套用页面草稿、角色、默认模型或 Shell 配置。
+    func updatePublishedMenu(_ refresh: PublishedMenuRefresh, entries: [ModelCatalogEntry]) async {
+        guard selectedAgent == nil, !Task.isCancelled, managedCatalogAuthorization === refresh.authorization,
+              !entries.isEmpty, entries.allSatisfy({ $0.sourceIssue == nil }) else { return }
+        let result = await configurationService.synchronizePublishedClaudeMenu(
+            source: refresh.source, models: ModelCatalog.agentSetupModels(from: entries),
+            authorization: refresh.authorization)
+        if result?.success == false {
+            logger.debug("[AgentSetupViewModel] Published Claude menu update deferred")
+        }
+    }
 
     /// 已接管目录的后续同步复用原 VM、目录读取依赖和请求世代；不创建后台轮询。
     /// 配置页打开时保留未保存草稿，由现有保存按钮统一提交；关闭后才同步磁盘中的受管配置。
@@ -1402,6 +1563,7 @@ final class AgentSetupViewModel {
         modelLoadGeneration = generation
         // 从首次挂起前固定来源；模型目录返回后才取 client 会把旧目录与新账号注册信息拼接。
         let sourceClient = quotaViewModel?.apiClient
+        let configuredProviders = sourceClient == nil ? [] : quotaViewModel?.configuredQuotaProviders ?? []
         func isCurrentSource() -> Bool {
             modelLoadGeneration == generation && selectedAgent == nil && canCommit() && !Task.isCancelled
                 && sourceClient === quotaViewModel?.apiClient
@@ -1415,11 +1577,11 @@ final class AgentSetupViewModel {
         guard let config = await configurationService.managedClaudeConfiguration(serviceBaseURLs: serviceBaseURLs),
               isCurrentSource() else { return nil }
         do {
-            var selection = try await fetchModels(config.proxyURL, config.apiKey, false)
+            var selection = try await fetchModels(config.proxyURL, config.apiKey, .browse)
             guard isCurrentSource() else { return nil }
             // 关闭配置页后的账号联动沿用同一来源投影，避免下一轮同步又退回重复 ID。
             if let client = sourceClient {
-                do { selection = try await AgentModelSourceCatalog.enrich(selection, client: client) }
+                do { selection = try await AgentModelSourceCatalog.enrich(selection, client: client, configuredProviders: configuredProviders) }
                 catch is CancellationError { throw CancellationError() }
                 catch { logger.debug("[AgentSetupViewModel] Background CPA model source metadata unavailable") }
                 guard client === quotaViewModel?.apiClient else { return nil }

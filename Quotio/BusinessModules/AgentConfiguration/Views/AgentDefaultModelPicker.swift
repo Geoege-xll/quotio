@@ -22,6 +22,7 @@ struct AgentDefaultModelPicker: View {
     var usesExplicitClaudeContextEntry = false
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(QuotaViewModel.self) private var quotaViewModel: QuotaViewModel?
     @State private var isPresented = false
     @FocusState private var pickerFocused: Bool
     @State private var search = ""
@@ -32,6 +33,7 @@ struct AgentDefaultModelPicker: View {
         case all
         case roles
         case provider(AIProvider)
+        case account(AvailableModel.AccountRegistration)
         case other
 
         var id: String {
@@ -39,18 +41,25 @@ struct AgentDefaultModelPicker: View {
             case .all: return "all"
             case .roles: return "roles"
             case .provider(let p): return p.rawValue
+            case .account(let account): return account.id
             case .other: return "other"
             }
         }
 
-        var title: String {
+        @MainActor
+        func title(hidingSensitiveInfo: Bool) -> String {
             switch self {
             case .all: return "cpaAliases.allProviders".localized()
             case .roles: return "cpaAliases.followRole".localized()
             case .provider(let p): return p.displayName
+            case .account(let account): return account.displayName(hidingSensitiveInfo: hidingSensitiveInfo)
             case .other: return "usage.replica.other".localized()
             }
         }
+    }
+
+    private var hidingSensitiveInfo: Bool {
+        (quotaViewModel?.menuBarSettings ?? MenuBarSettingsManager.shared).hideSensitiveInfo
     }
 
     private var candidatePolicy: AgentModelCandidatePolicy {
@@ -182,10 +191,16 @@ struct AgentDefaultModelPicker: View {
     }
 
     // MARK: - Filtered Models and Categories
-    private var availableCategories: [PickerCategory] {
+    var availableCategories: [PickerCategory] {
         var list: [PickerCategory] = [.all]
         if agent == .claudeCode && allowsRoleSelection {
             list.append(.roles)
+        }
+
+        if candidatePolicy.hasCPARegistrationContext {
+            list += candidatePolicy.accountRegistrations.map(PickerCategory.account)
+            if !candidatePolicy.unassignedModelIDs.isEmpty { list.append(.other) }
+            return list
         }
 
         var found = Set<AIProvider>()
@@ -253,6 +268,16 @@ struct AgentDefaultModelPicker: View {
             .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     }
 
+    private func accountOptions(_ account: AvailableModel.AccountRegistration) -> (aliases: [CPAModelAlias], models: [String]) {
+        let ids = candidatePolicy.modelIDs(for: account.id)
+        return (matchingAliases.filter { ids.contains($0.alias) }, matchingModels.filter { ids.contains($0) })
+    }
+
+    private var unassignedOptions: (aliases: [CPAModelAlias], models: [String]) {
+        let ids = candidatePolicy.unassignedModelIDs
+        return (matchingAliases.filter { ids.contains($0.alias) }, matchingModels.filter { ids.contains($0) })
+    }
+
     private func aliases(for provider: AIProvider) -> [CPAModelAlias] {
         matchingAliases.filter { detectProvider(for: $0) == provider }
     }
@@ -299,12 +324,19 @@ struct AgentDefaultModelPicker: View {
     private var isContentEmpty: Bool {
         switch selectedCategory {
         case .all:
-            return matchingRoleSlots.isEmpty && displayProviders.isEmpty && unclassifiedAliases.isEmpty && unclassifiedModels.isEmpty
+            return matchingRoleSlots.isEmpty && matchingAliases.isEmpty && matchingModels.isEmpty
         case .roles:
             return matchingRoleSlots.isEmpty
         case .provider(let p):
             return aliases(for: p).isEmpty && models(for: p).isEmpty
+        case .account(let account):
+            let options = accountOptions(account)
+            return options.aliases.isEmpty && options.models.isEmpty
         case .other:
+            if candidatePolicy.hasCPARegistrationContext {
+                let options = unassignedOptions
+                return options.aliases.isEmpty && options.models.isEmpty
+            }
             return unclassifiedAliases.isEmpty && unclassifiedModels.isEmpty
         }
     }
@@ -469,6 +501,9 @@ struct AgentDefaultModelPicker: View {
         }
         .frame(width: 540)
         .background(QuotioTheme.Colors.cardBackground(for: colorScheme))
+        .onChange(of: availableCategories) { _, categories in
+            if !categories.contains(selectedCategory) { selectedCategory = .all }
+        }
     }
 
     // MARK: - Search Bar
@@ -528,8 +563,9 @@ struct AgentDefaultModelPicker: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(category.title)
-        .accessibilityLabel(category.title)
+        .help(category.title(hidingSensitiveInfo: hidingSensitiveInfo))
+        .accessibilityLabel(category.title(hidingSensitiveInfo: hidingSensitiveInfo))
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     @ViewBuilder
@@ -545,6 +581,12 @@ struct AgentDefaultModelPicker: View {
                 .foregroundStyle(agent.color)
         case .provider(let provider):
             ProviderIcon(provider: provider, size: size)
+        case .account(let account):
+            if let provider = iconProvider(for: account) {
+                ProviderIcon(provider: provider, size: size)
+            } else {
+                Image(systemName: "person.crop.circle").font(.system(size: size * 0.75))
+            }
         case .other:
             Image(systemName: "cpu")
                 .font(.system(size: size * 0.75))
@@ -557,8 +599,14 @@ struct AgentDefaultModelPicker: View {
         case .all: return Color.accentColor
         case .roles: return agent.color
         case .provider(let p): return p.color
+        case .account(let account): return iconProvider(for: account)?.color ?? Color.secondary
         case .other: return Color.secondary
         }
+    }
+
+    private func iconProvider(for account: AvailableModel.AccountRegistration) -> AIProvider? {
+        if ["OpenAI Official API Key", "Codex OAuth"].contains(account.platform) { return .codex }
+        return detectProvider(for: "", provider: account.platform)
     }
 
     // MARK: - Model Content List
@@ -586,8 +634,17 @@ struct AgentDefaultModelPicker: View {
                     rolesCategoryContent
                 case .provider(let provider):
                     providerCategoryContent(provider)
+                case .account(let account):
+                    let options = accountOptions(account)
+                    catalogOptions(account.displayName(hidingSensitiveInfo: hidingSensitiveInfo),
+                                   aliases: options.aliases, models: options.models, provider: iconProvider(for: account))
                 case .other:
-                    otherCategoryContent
+                    if candidatePolicy.hasCPARegistrationContext {
+                        let options = unassignedOptions
+                        catalogOptions("usage.replica.other".localized(), aliases: options.aliases, models: options.models)
+                    } else {
+                        otherCategoryContent
+                    }
                 }
 
                 if let status = catalogStatus.messageKey {
@@ -612,27 +669,26 @@ struct AgentDefaultModelPicker: View {
             }
         }
 
-        ForEach(displayProviders) { provider in
-            let pAliases = aliases(for: provider)
-            let pModels = models(for: provider)
-            if !pAliases.isEmpty || !pModels.isEmpty {
-                sectionHeader(provider.displayName, count: pAliases.count + pModels.count)
-                ForEach(pAliases) { alias in
-                    aliasOptionRow(alias, provider: provider)
-                }
-                ForEach(pModels, id: \.self) { model in
-                    modelOptionRow(model, provider: provider)
-                }
+        if candidatePolicy.hasCPARegistrationContext {
+            // “全部”保留单份真实请求 ID；每条行内说明列出已确认来源，账号筛选才展开重叠成员。
+            catalogOptions("cpaAliases.allProviders".localized(), aliases: matchingAliases, models: matchingModels)
+        } else {
+            ForEach(displayProviders) { provider in
+                providerCategoryContent(provider)
             }
+            otherCategoryContent
         }
+    }
 
-        if !unclassifiedAliases.isEmpty || !unclassifiedModels.isEmpty {
-            sectionHeader("usage.replica.other".localized(), count: unclassifiedAliases.count + unclassifiedModels.count)
-            ForEach(unclassifiedAliases) { alias in
-                aliasOptionRow(alias, provider: nil)
+    @ViewBuilder
+    private func catalogOptions(_ title: String, aliases: [CPAModelAlias], models: [String], provider: AIProvider? = nil) -> some View {
+        if !aliases.isEmpty || !models.isEmpty {
+            sectionHeader(title, count: aliases.count + models.count)
+            ForEach(aliases) { alias in
+                aliasOptionRow(alias, provider: provider ?? detectProvider(for: alias))
             }
-            ForEach(unclassifiedModels, id: \.self) { model in
-                modelOptionRow(model, provider: nil)
+            ForEach(models, id: \.self) { model in
+                modelOptionRow(model, provider: provider ?? detectProvider(forModelName: model))
             }
         }
     }
@@ -808,10 +864,11 @@ struct AgentDefaultModelPicker: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
 
-                        Text("· " + (provider?.displayName ?? entry.provider))
+                        Text("· " + (candidatePolicy.registrationDescription(for: entry.alias, hidingSensitiveInfo: hidingSensitiveInfo)
+                            ?? provider?.displayName ?? entry.provider))
                             .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(1)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
 
@@ -866,11 +923,11 @@ struct AgentDefaultModelPicker: View {
                         }
                     }
 
-                    if let provider {
-                        Text(verbatim: provider.displayName)
+                    if let source = candidatePolicy.registrationDescription(for: name, hidingSensitiveInfo: hidingSensitiveInfo) ?? provider?.displayName {
+                        Text(verbatim: source)
                             .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(1)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
 

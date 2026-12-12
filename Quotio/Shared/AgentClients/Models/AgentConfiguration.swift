@@ -193,11 +193,19 @@ nonisolated struct AgentConfiguration: Codable, Equatable, Sendable {
         return result
     }
 
-    /// Claude Code 的补全使用说明，选择面板使用显示名称；自定义名称不能代替请求 ID。
-    /// 名称只放在标题中，说明只展示请求目标，避免会话面板重复显示自定义名称。
+    /// 草稿仅投影明确存在的映射。显式上下文开关先于旧 ID 的后缀，再由角色链传递。
+    func claudeRolePresentation(availableModels: [AvailableModel]) -> ClaudeModelPresentation.RoleProjection {
+        let selectors = modelSlots.reduce(into: [ModelSlot: String]()) { result, entry in
+            let reference = ClaudeModelReference(entry.value)
+            guard reference.kind != .empty else { return }
+            result[entry.key] = claudeRequestModel(for: entry.key)
+        }
+        return .init(selectors: selectors, availableModels: availableModels, hints: claudeModelPlatformHints)
+    }
+
+    /// 兼容历史调用；未映射角色的说明留空，不从旧生成器兜底推断 CLI 的原生目标。
     func claudeModelDescription(for slot: ModelSlot, availableModels: [AvailableModel] = []) -> String {
-        let request = resolvedClaudeReference(slot.rawValue)?.selector ?? claudeRequestModel(for: slot)
-        return ClaudeModelPresentation.platformModel(request, availableModels: availableModels, hints: claudeModelPlatformHints)
+        claudeRolePresentation(availableModels: availableModels).description(for: slot.rawValue) ?? ""
     }
 
     /// Fable 未指定时沿用 CLI 自己的原生默认，不擅自钉住一个代理未提供的模型。

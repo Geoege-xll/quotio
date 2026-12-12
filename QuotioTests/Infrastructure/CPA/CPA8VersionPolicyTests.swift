@@ -3,6 +3,44 @@ import Yams
 @testable import QuotioPlus
 
 final class CPA8VersionPolicyTests: XCTestCase {
+    #if DEBUG
+    @MainActor
+    func testActivatingVersionPreservesExistingFilesAndRepairsDanglingLink() throws {
+        // 只用空文件验证安装目录与链接，不执行文件，也不接触真实版本库。
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let storage = ProxyStorageManager(testingDirectory: root)
+        let upstream = root.appendingPathComponent("upstream")
+        let current = upstream.appendingPathComponent("current")
+        let manager = FileManager.default
+        try manager.createDirectory(at: upstream, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: root) }
+        for version in ["8.0.31", "8.1.14"] {
+            let folder = upstream.appendingPathComponent("v\(version)")
+            try manager.createDirectory(at: folder, withIntermediateDirectories: false)
+            let binary = folder.appendingPathComponent("CLIProxyAPI")
+            try Data().write(to: binary)
+            try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: binary.path)
+        }
+        try storage.setCurrentVersion("8.0.31")
+        XCTAssertEqual(storage.currentVersion, "8.0.31")
+        try manager.createDirectory(at: upstream.appendingPathComponent("v8.0.32"), withIntermediateDirectories: false)
+        XCTAssertThrowsError(try storage.setCurrentVersion("8.0.32"))
+        XCTAssertThrowsError(try storage.setCurrentVersion("8.0.32/../v8.1.14"))
+        XCTAssertEqual(storage.currentVersion, "8.0.31")
+        try storage.setCurrentVersion("8.1.14")
+        XCTAssertEqual(storage.currentVersion, "8.1.14")
+        XCTAssertEqual(try manager.destinationOfSymbolicLink(atPath: current.path), "v8.1.14")
+        try manager.removeItem(at: upstream.appendingPathComponent("v8.1.14"))
+        XCTAssertNil(storage.currentBinaryPath)
+        try storage.setCurrentVersion("8.0.31")
+        XCTAssertNotNil(storage.currentBinaryPath)
+        try manager.removeItem(at: current)
+        try Data("keep".utf8).write(to: current)
+        XCTAssertThrowsError(try storage.setCurrentVersion("8.0.31"))
+        XCTAssertEqual(try Data(contentsOf: current), Data("keep".utf8))
+    }
+    #endif
+
     func testOnlyCPA8ReleasesCanBeActivated() {
         // 官方仍同时发布 7.x；版本过滤必须解析主版本，不能误收 7.x 或 80.x。
         for accepted in ["8.0.31", "v8.0.32", "8.1.0", "8.2.1-1"] {
@@ -152,6 +190,36 @@ final class CPA8VersionPolicyTests: XCTestCase {
         let withRequests = try CPAConfigLayout.updating(updated, path: ["requests", "proxy-url"], value: "")
         XCTAssertTrue(withRequests.contains("requests:\n  proxy-url: \"\""))
         XCTAssertTrue(withRequests.contains("# 自定义凭据说明"))
+    }
+
+    func testManagementUpdateTargetsLegacyMappingWithoutRewritingUnrelatedKeys() throws {
+        let yaml = """
+        # secret-key: "documentation"
+        other:
+          secret-key: "unrelated"
+        remote-management:
+          secret-key: "fixture-old" # preserve
+          allow-remote: false
+        """
+        let output = try CPAConfigLayout.updatingManagementKey(yaml, value: "fixture-new")
+        XCTAssertEqual(output, yaml.replacingOccurrences(of: "fixture-old", with: "fixture-new"))
+        XCTAssertEqual(try CPAConfigLayout.updatingManagementKey(output, value: "fixture-new"), output)
+    }
+
+    func testManagementUpdateUsesV8OrRejectsAmbiguousDocuments() throws {
+        let yaml = """
+        remote-management: {secret-key: keep}
+        management: {allow-remote: false, secret-key: old} # preserve
+        """
+        let output = try CPAConfigLayout.updatingManagementKey(yaml, value: "fixture#new")
+        let root = try XCTUnwrap(Yams.load(yaml: output) as? [String: Any])
+        XCTAssertEqual((root["management"] as? [String: Any])?["secret-key"] as? String, "fixture#new")
+        XCTAssertEqual((root["remote-management"] as? [String: Any])?["secret-key"] as? String, "keep")
+        XCTAssertTrue(output.contains("# preserve"))
+        for invalid in ["other: {secret-key: unrelated}", "management: []\nremote-management: {secret-key: keep}",
+                        "management: {secret-key: [a,b]}", "invalid: ["] {
+            XCTAssertThrowsError(try CPAConfigLayout.updatingManagementKey(invalid, value: "fixture"))
+        }
     }
 
     func testInlineV8MappingsRemainValidAndKeepTrailingComments() throws {

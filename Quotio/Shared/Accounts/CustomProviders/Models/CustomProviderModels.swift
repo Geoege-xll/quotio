@@ -34,7 +34,8 @@ enum CustomProviderType: String, CaseIterable, Codable, Identifiable, Sendable {
         }
     }
 
-    var displayName: String {
+    /// 注册来源在后台读取时只需要固定名称；本地化展示继续走主执行器上的入口。
+    nonisolated var displayName: String {
         switch self {
         case .openaiCompatibility: return "OpenAI Compatible"
         case .claudeCompatibility: return "Claude Compatible"
@@ -415,7 +416,7 @@ enum CustomProviderAPIProtocol: String, Codable, CaseIterable, Identifiable, Sen
 /// A user-defined custom provider configuration
 struct CustomProvider: Codable, Identifiable, Hashable, Sendable {
     /// 官方添加表单与 CPA 路由共用规范基址，防止两个入口产生不同的版本路径。
-    static let officialOpenAIBaseURL = "https://api.openai.com/v1"
+    nonisolated static let officialOpenAIBaseURL = "https://api.openai.com/v1"
 
     let id: UUID
     var name: String
@@ -432,7 +433,9 @@ struct CustomProvider: Codable, Identifiable, Hashable, Sendable {
     var apiProtocol: CustomProviderAPIProtocol
 
     /// 严格比较端点，不凭模型名、账号名称或相似域名判断官方服务，也不接受 URL 中的认证或查询覆盖。
-    var isOfficialOpenAIEndpoint: Bool {
+    nonisolated var isOfficialOpenAIEndpoint: Bool { Self.isOfficialOpenAIEndpoint(baseURL) }
+
+    nonisolated static func isOfficialOpenAIEndpoint(_ baseURL: String) -> Bool {
         guard let url = URLComponents(string: baseURL.trimmingCharacters(in: .whitespacesAndNewlines)),
               url.scheme?.lowercased() == "https", url.host?.lowercased() == "api.openai.com",
               url.port == nil || url.port == 443, url.user == nil, url.password == nil,
@@ -440,7 +443,7 @@ struct CustomProvider: Codable, Identifiable, Hashable, Sendable {
         return ["", "/", "/v1", "/v1/"].contains(url.path)
     }
 
-    var usesResponsesAPI: Bool {
+    nonisolated var usesResponsesAPI: Bool {
         guard type == .openaiCompatibility else { return type == .codexCompatibility }
         switch apiProtocol {
         case .automatic: return isOfficialOpenAIEndpoint
@@ -450,7 +453,7 @@ struct CustomProvider: Codable, Identifiable, Hashable, Sendable {
     }
 
     /// 官方 Messages／Responses 基址统一为 /v1；第三方部署前缀与自定义 URL 保持原值。
-    var cpaBaseURL: String { isOfficialOpenAIEndpoint ? Self.officialOpenAIBaseURL : baseURL }
+    nonisolated var cpaBaseURL: String { isOfficialOpenAIEndpoint ? Self.officialOpenAIBaseURL : baseURL }
 
     init(
         id: UUID = UUID(),

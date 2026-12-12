@@ -46,7 +46,7 @@ enum AppLanguage: String, CaseIterable, Identifiable, Codable {
             return bundle
         }
         #if DEBUG
-        Log.debug("LanguageManager: Bundle not found for \\(rawValue), falling back to main bundle")
+        Log.debug("LanguageManager: Bundle not found for \(rawValue), falling back to main bundle")
         #endif
         return host
     }
@@ -105,7 +105,25 @@ final class LanguageManager {
     }
 
     func localized(_ key: String) -> String {
-        NSLocalizedString(key, bundle: currentLanguage.bundle, comment: "")
+        Self.localized(key, languageCode: currentLanguage.rawValue)
+    }
+
+    /// 直接从指定语言的 lproj 读取时，Foundation 不会继续查找其他语言目录。
+    /// 用独立的缺失标记区分「没有翻译」和「译文恰好等于键」，仅在缺失时查英文资源。
+    /// 两种调用路径共用查找规则，后台任务无需访问主线程的语言状态。
+    nonisolated static func localized(_ key: String, languageCode: String) -> String {
+        let host = resourceBundle
+        let missing = "\u{1}"
+        if let path = host.path(forResource: languageCode, ofType: "lproj"),
+           let bundle = Bundle(path: path) {
+            let value = bundle.localizedString(forKey: key, value: missing, table: nil)
+            if value != missing { return value }
+            if languageCode == "en" { return key }
+        }
+        if let path = host.path(forResource: "en", ofType: "lproj"), let english = Bundle(path: path) {
+            return english.localizedString(forKey: key, value: nil, table: nil)
+        }
+        return host.localizedString(forKey: key, value: nil, table: nil)
     }
 }
 
@@ -122,12 +140,6 @@ extension String {
     nonisolated func localizedStatic() -> String {
         let saved = UserDefaults.standard.string(forKey: "appLanguage") ?? "en"
         let migrated = (saved == "zh") ? "zh-Hans" : saved
-        let host = LanguageManager.resourceBundle
-
-        if let path = host.path(forResource: migrated, ofType: "lproj"),
-           let bundle = Bundle(path: path) {
-            return NSLocalizedString(self, bundle: bundle, comment: "")
-        }
-        return NSLocalizedString(self, bundle: host, comment: "")
+        return LanguageManager.localized(self, languageCode: migrated)
     }
 }

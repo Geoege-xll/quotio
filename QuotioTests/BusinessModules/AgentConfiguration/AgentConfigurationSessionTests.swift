@@ -39,7 +39,9 @@ final class AgentConfigurationSessionTests: XCTestCase {
         return url
     }
     private func model(_ id: String) -> AvailableModel {
-        .init(id: id, name: id, provider: "fixture", isDefault: false)
+        // 本组的每道屏障模拟一次完整目录响应。缺少上下文会触发独立的 Claude 元数据请求，
+        // 其补全行为由 AgentConfigurationApplyInteractionTests 单独验证。
+        .init(id: id, name: id, provider: "fixture", isDefault: false, contextWindow: 200_000)
     }
     private func vm(
         home: URL,
@@ -103,6 +105,35 @@ final class AgentConfigurationSessionTests: XCTestCase {
         }
     }
 
+    func testStatusRefreshRejectsOlderResultAndKeepsCurrentLoadingState() async throws {
+        let starts = (0..<3).map { expectation(description: "客户端探测 \($0)") }
+        let gates = starts.map { Gate<[AgentStatus]>($0) }
+        let requests = Sequence(gates)
+        let model = AgentSetupViewModel(configurationService: AgentConfigurationService(homeDirectory: try home()),
+                                        detectAgentStatuses: { _ in await requests.next() })
+        func status(_ version: String) -> AgentStatus {
+            .init(agent: .claudeCode, installed: true, configured: true, binaryPath: "/fixture/claude",
+                  version: version, installMethod: .homebrewCask(name: "claude-code"))
+        }
+        // 模拟旧检测在安装后的强制刷新之前、之后各返回一次，不依赖实际 CLI 或延时。
+        let first = Task { await model.refreshAgentStatuses() }
+        await fulfillment(of: [starts[0]], timeout: 2)
+        let second = Task { await model.refreshAgentStatuses() }
+        await fulfillment(of: [starts[1]], timeout: 2)
+        let newest = Task { await model.refreshAgentStatuses(forceRefresh: true) }
+        await fulfillment(of: [starts[2]], timeout: 2)
+        await gates[1].release([status("stale")])
+        await second.value
+        XCTAssertTrue(model.isLoading)
+        XCTAssertTrue(model.agentStatuses.isEmpty)
+        await gates[2].release([status("installed")])
+        await newest.value
+        await gates[0].release([status("oldest")])
+        await first.value
+        XCTAssertEqual(model.status(for: .claudeCode)?.version, "installed")
+        XCTAssertFalse(model.isLoading)
+    }
+
     func testThreeRefreshesWithIdenticalCredentialsKeepLatestAndItsLoadingState() async throws {
         let starts = (0..<3).map { expectation(description: "刷新 \($0)") }
         let gates = starts.map { Gate<Result<[AvailableModel], URLError>>($0) }
@@ -151,12 +182,13 @@ final class AgentConfigurationSessionTests: XCTestCase {
         let gates = starts.map { Gate<ConnectionTestResult>($0) }
         let requests = Sequence(gates)
         let vm = vm(home: try home(), probe: { _, _ in await requests.next() })
-        let oldID = vm.startConfiguration(for: .claudeCode, apiKey: "same-key")
+        // 普通客户端走连接探测，Claude 的作用域配置另走目录验证，两个入口都要覆盖。
+        let oldID = vm.startConfiguration(for: .codexCLI, apiKey: "same-key")
         try await ready(vm)
         let old = Task { await vm.testConnection(sessionID: oldID) }
         await fulfillment(of: [starts[0]], timeout: 2)
         vm.dismissConfiguration(sessionID: oldID)
-        let newID = vm.startConfiguration(for: .claudeCode, apiKey: "same-key")
+        let newID = vm.startConfiguration(for: .codexCLI, apiKey: "same-key")
         try await ready(vm)
         let new = Task { await vm.testConnection(sessionID: newID) }
         await fulfillment(of: [starts[1]], timeout: 2)
@@ -168,6 +200,40 @@ final class AgentConfigurationSessionTests: XCTestCase {
         await new.value
         XCTAssertEqual(vm.testResult?.message, "new-result")
         XCTAssertFalse(vm.isTesting)
+    }
+
+    func testOldClaudeDirectoryVerificationCannotPublishIntoReopenedSession() async throws {
+        let starts = (0..<4).map { expectation(description: "Claude 目录请求 \($0)") }
+        let gates = starts.map { Gate<Result<[AvailableModel], URLError>>($0) }
+        let requests = Sequence(gates)
+        let modelVM = vm(home: try home(), fetch: { _, _ in try await requests.next().get() }, probe: { _, _ in
+            XCTFail("Claude 验证应直接刷新目录")
+            return .init(success: false, message: "unexpected", latencyMs: nil, modelResponded: nil)
+        })
+        // 两次打开各有一次目录初读和一次显式验证，旧验证在新验证挂起后才返回。
+        func open(_ index: Int) async throws -> UUID {
+            let session = modelVM.startConfiguration(for: .claudeCode, apiKey: "same-key")
+            await fulfillment(of: [starts[index]], timeout: 2)
+            await gates[index].release(.success([model("initial")]))
+            try await ready(modelVM)
+            return session
+        }
+        let oldID = try await open(0)
+        let old = Task { await modelVM.testConnection(sessionID: oldID) }
+        await fulfillment(of: [starts[1]], timeout: 2)
+        modelVM.dismissConfiguration(sessionID: oldID)
+        let newID = try await open(2)
+        let new = Task { await modelVM.testConnection(sessionID: newID) }
+        await fulfillment(of: [starts[3]], timeout: 2)
+        await gates[1].release(.failure(URLError(.badServerResponse)))
+        await old.value
+        XCTAssertNil(modelVM.testResult)
+        XCTAssertTrue(modelVM.isTesting)
+        await gates[3].release(.success([model("verified")]))
+        await new.value
+        XCTAssertEqual(modelVM.testResult?.success, true)
+        XCTAssertEqual(modelVM.availableModels.map(\.id), ["verified"])
+        XCTAssertFalse(modelVM.isTesting)
     }
 
     func testConsecutiveConnectionTestsInSameSessionKeepLastResponse() async throws {
@@ -299,11 +365,11 @@ final class AgentConfigurationSessionTests: XCTestCase {
         XCTAssertEqual(vm.currentModelCandidates.map(\.id), ["restored-model"])
     }
 
-    /// 页面回读必须保留原服务和它自己的认证；只有同一当前 CPA 才沿用入口提供的新 key。
-    func testSavedSourceKeepsExternalCredentialsAndSameCPAKeepsCurrentKey() async throws {
+    /// 外部地址和同址不同账号都应保留文件中选定的凭据，避免用入口 key 验证另一份配置。
+    func testSavedSourceKeepsItsOwnCredentialsEvenOnSameCPA() async throws {
         for (baseURL, expectedURL, expectedKey) in [
             ("https://external.invalid/proxy", "https://external.invalid/proxy/v1", "saved-key"),
-            ("https://fixture.invalid", "https://fixture.invalid/v1", "new-cpa-key")
+            ("https://fixture.invalid", "https://fixture.invalid/v1", "saved-key")
         ] {
             let vm = vm(home: try home(), fetch: { url, key in
                 XCTAssertEqual(url, expectedURL)

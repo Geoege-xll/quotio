@@ -7,6 +7,7 @@
 //
 
 import Foundation
+import Darwin
 import SQLite3
 
 /// Service for interacting with Antigravity IDE's state database
@@ -30,22 +31,16 @@ actor AntigravityDatabaseService {
         return candidateStandard
     }
 
-    private static var databasePath: URL {
-        resolvedGlobalStorageDirectory.appendingPathComponent("state.vscdb")
+    /// 生产仍在每次操作时解析当前 IDE 目录。测试只注入临时 SQLite 文件。
+    private let databaseOverride: URL?
+    init(databaseURL: URL? = nil) {
+        self.databaseOverride = databaseURL
     }
-    
-    private static var backupPath: URL {
-        resolvedGlobalStorageDirectory.appendingPathComponent("state.vscdb.quotio.backup")
+
+    private var databasePath: URL {
+        databaseOverride ?? Self.resolvedGlobalStorageDirectory.appendingPathComponent("state.vscdb")
     }
-    
-    private static var walPath: URL {
-        resolvedGlobalStorageDirectory.appendingPathComponent("state.vscdb-wal")
-    }
-    
-    private static var shmPath: URL {
-        resolvedGlobalStorageDirectory.appendingPathComponent("state.vscdb-shm")
-    }
-    
+
     private static let oldFormatKey = "jetskiStateSync.agentManagerInitState"
     private static let newFormatKey = "antigravityUnifiedStateSync.oauthToken"
     private static let serviceMachineIdKey = "storage.serviceMachineId"
@@ -85,7 +80,7 @@ actor AntigravityDatabaseService {
     
     /// Check if Antigravity database exists
     func databaseExists() -> Bool {
-        FileManager.default.fileExists(atPath: Self.databasePath.path)
+        FileManager.default.fileExists(atPath: databasePath.path)
     }
     
     // MARK: - SQLite Helpers
@@ -94,12 +89,13 @@ actor AntigravityDatabaseService {
     private static let sqliteBusyTimeoutMs: Int32 = Int32(sqliteTimeout * 1000)
     private static let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
     
-    private func withDatabase<T>(readOnly: Bool, _ body: (OpaquePointer) throws -> T) throws -> T {
+    private func withDatabase<T>(at file: URL? = nil, readOnly: Bool, _ body: (OpaquePointer) throws -> T) throws -> T {
         var db: OpaquePointer?
         let flags = readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE
-        let openResult = sqlite3_open_v2(Self.databasePath.path, &db, flags, nil)
+        let openResult = sqlite3_open_v2((file ?? databasePath).path, &db, flags, nil)
         
         if openResult == SQLITE_BUSY || openResult == SQLITE_LOCKED {
+            if let db { sqlite3_close(db) }
             throw DatabaseError.timeout
         }
         guard openResult == SQLITE_OK, let db else {
@@ -224,60 +220,81 @@ actor AntigravityDatabaseService {
     
     // MARK: - Backup/Restore
     
-    /// Create backup of database before modification
-    func createBackup() async throws {
-        guard databaseExists() else {
+    /// 只有本次成功生成快照才能获得回滚凭据。两个 IDE 目录的优先级变化时，
+    /// 仍然还原原来的数据库，绝不从另一目录取旧备份覆盖当前库。
+    nonisolated struct Backup: Sendable {
+        fileprivate let database: URL
+        fileprivate var file: URL { database.appendingPathExtension("quotio.backup") }
+        /// 两个版本的 IDE 可同时存在，只能修改本次快照所属目录中的设备配置。
+        var storageFile: URL { database.deletingLastPathComponent().appendingPathComponent("storage.json") }
+    }
+
+    /// 让 SQLite 读取包含已提交 WAL 页的一致视图。目标库的写入事务也由 SQLite 管理，
+    /// 遇到锁或损坏时回滚，不能通过手动删除 -wal、-shm 或原库来解除占用。
+    private func copyDatabase(from source: URL, to destination: URL, creatingBackup: Bool) throws {
+        // 已退出的 IDE 可能只留下 WAL 模式的主文件，SQLite 首次打开时需要建立共享内存。
+        // 对主库仍禁止 CREATE，且只执行读取。恢复时从单文件快照读取，严格只读。
+        try withDatabase(at: source, readOnly: !creatingBackup) { reader in
+            // 空文件也能被 SQLite 打开，必须先证实源库具有 IDE 的基本表结构。
+            try executeSimpleStatement("SELECT key, value FROM ItemTable LIMIT 1", db: reader)
+            try withDatabase(at: destination, readOnly: false) { writer in
+                guard let copy = sqlite3_backup_init(writer, "main", reader, "main") else {
+                    throw sqliteError(writer, code: sqlite3_errcode(writer))
+                }
+                let step = sqlite3_backup_step(copy, -1)
+                let finish = sqlite3_backup_finish(copy)
+                guard step == SQLITE_DONE else { throw sqliteError(writer, code: step) }
+                try handleSQLiteResult(finish, db: writer)
+            }
+        }
+    }
+
+    func createBackup() throws -> Backup {
+        let backup = Backup(database: databasePath)
+        guard FileManager.default.fileExists(atPath: backup.database.path) else {
             throw DatabaseError.databaseNotFound
         }
-        
+        let temporary = backup.file.appendingPathExtension(UUID().uuidString)
         do {
-            // Remove existing backup if present
-            if FileManager.default.fileExists(atPath: Self.backupPath.path) {
-                try FileManager.default.removeItem(at: Self.backupPath)
+            try Task.checkCancellation()
+            // 备份可能含账号信息，空文件先限制为仅当前用户可读写。完整写入并关闭后，
+            // 再在同一目录原子替换旧备份，任何前置失败都不破坏原有副本。
+            try Data().write(to: temporary, options: .withoutOverwriting)
+            defer { try? FileManager.default.removeItem(at: temporary) }
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temporary.path)
+            try copyDatabase(from: backup.database, to: temporary, creatingBackup: true)
+            // SQLite 备份会复制源文件头中的 WAL 模式。仅对新副本切换回单文件模式，
+            // 保证改名后可独立只读打开，也不会把备份的日志残留在临时路径。
+            try withDatabase(at: temporary, readOnly: false) { db in
+                try executeSimpleStatement("PRAGMA journal_mode=DELETE", db: db)
             }
-            
-            try FileManager.default.copyItem(at: Self.databasePath, to: Self.backupPath)
+            try withDatabase(at: temporary, readOnly: true) { db in
+                try executeSimpleStatement("SELECT key, value FROM ItemTable LIMIT 1", db: db)
+            }
+            try Task.checkCancellation()
+            guard rename(temporary.path, backup.file.path) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            return backup
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             throw DatabaseError.backupFailed(error)
         }
     }
-    
-    /// Restore database from backup
-    func restoreFromBackup() async throws {
-        guard FileManager.default.fileExists(atPath: Self.backupPath.path) else {
-            throw DatabaseError.restoreFailed(NSError(domain: "Quotio", code: 1, userInfo: [NSLocalizedDescriptionKey: "No backup found"]))
-        }
-        
+
+    func restoreFromBackup(_ backup: Backup) throws {
         do {
-            // Remove current database
-            if FileManager.default.fileExists(atPath: Self.databasePath.path) {
-                try FileManager.default.removeItem(at: Self.databasePath)
-            }
-            
-            // Restore from backup
-            try FileManager.default.copyItem(at: Self.backupPath, to: Self.databasePath)
+            try copyDatabase(from: backup.file, to: backup.database, creatingBackup: false)
         } catch {
             throw DatabaseError.restoreFailed(error)
         }
     }
-    
-    /// Remove backup file after successful operation
-    func removeBackup() async {
-        try? FileManager.default.removeItem(at: Self.backupPath)
+
+    func removeBackup(_ backup: Backup) {
+        try? FileManager.default.removeItem(at: backup.file)
     }
-    
-    /// Check if backup exists
-    func backupExists() -> Bool {
-        FileManager.default.fileExists(atPath: Self.backupPath.path)
-    }
-    
-    /// Remove WAL and SHM files to release database locks
-    /// Should be called after IDE termination
-    func cleanupWALFiles() async {
-        try? FileManager.default.removeItem(at: Self.walPath)
-        try? FileManager.default.removeItem(at: Self.shmPath)
-    }
-    
+
     // MARK: - Auth Status Operations
     
     private static let authStatusKey = "antigravityAuthStatus"
@@ -325,6 +342,8 @@ actor AntigravityDatabaseService {
     ///   - maxRetries: Maximum retry attempts (default: 3)
     /// - Throws: Last encountered error after all retries exhausted
     func injectToken(
+        into backup: Backup,
+        machineId: String,
         accessToken: String,
         refreshToken: String,
         expiry: Int64,
@@ -334,9 +353,14 @@ actor AntigravityDatabaseService {
     ) async throws {
         var lastError: Error?
         
+        guard maxRetries > 0 else { throw DatabaseError.timeout }
         for attempt in 1...maxRetries {
+            // 切换被取消后不再重试写入，把控制权交回持有本次快照的切换器。
+            try Task.checkCancellation()
             do {
                 try injectTokenOnce(
+                    database: backup.database,
+                    machineId: machineId,
                     accessToken: accessToken,
                     refreshToken: refreshToken,
                     expiry: expiry,
@@ -353,7 +377,7 @@ actor AntigravityDatabaseService {
                 }
                 
                 let delayNs = Self.baseRetryDelayNs * UInt64(attempt)
-                try? await Task.sleep(nanoseconds: delayNs)
+                try await Task.sleep(nanoseconds: delayNs)
             }
         }
         
@@ -361,13 +385,15 @@ actor AntigravityDatabaseService {
     }
     
     private func injectTokenOnce(
+        database: URL,
+        machineId: String,
         accessToken: String,
         refreshToken: String,
         expiry: Int64,
         email: String,
         versionFormat: AntigravityVersionDetector.VersionFormat
     ) throws {
-        try withDatabase(readOnly: false) { db in
+        try withDatabase(at: database, readOnly: false) { db in
             try executeSimpleStatement("BEGIN IMMEDIATE TRANSACTION;", db: db)
             var shouldRollback = true
             defer {
@@ -419,7 +445,11 @@ actor AntigravityDatabaseService {
                 }
             }
             
+            // 账号、设备标识和引导状态必须同时提交。任一写入失败或此时被取消，
+            // 交由同一连接的 ROLLBACK 撤销，避免在重试间隙暴露不匹配的设备。
+            try writeValue(machineId, forKey: Self.serviceMachineIdKey, db: db)
             try writeValue("true", forKey: "antigravityOnboarding", db: db)
+            try Task.checkCancellation()
             try executeSimpleStatement("COMMIT;", db: db)
             shouldRollback = false
         }
@@ -466,16 +496,6 @@ actor AntigravityDatabaseService {
         )
         
         try writeValue(newState, forKey: Self.oldFormatKey, db: db)
-    }
-    
-    // MARK: - ServiceMachineId Sync
-    
-    /// Sync storage.serviceMachineId into state.vscdb ItemTable
-    func syncServiceMachineId(_ machineId: String) async throws {
-        guard databaseExists() else { return }
-        try withDatabase(readOnly: false) { db in
-            try writeValue(machineId, forKey: Self.serviceMachineIdKey, db: db)
-        }
     }
     
     /// Get current token info from database (for detecting active account)

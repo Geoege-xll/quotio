@@ -1,5 +1,4 @@
 import Foundation
-import Darwin
 
 /// Pi 的安装位置与会话目录互不绑定：Homebrew、npm 和独立发行包都使用同一套数据协议。
 /// 只检查明确的 bin 目录和 Node 版本目录，不启动交互 shell、不执行包管理器，也不扫描整个用户目录。
@@ -69,31 +68,10 @@ nonisolated struct PiAgentInstallation {
     /// 子进程设置硬超时，输出限制为短版本号；退出错误或 node 报错不能显示成版本号。
     func version(binaryPath: String) async -> String? {
         if let version = packageVersion(binaryPath: binaryPath) { return version }
-        let processEnvironment = processEnvironment(binaryPath: binaryPath)
-        return await Task.detached(priority: .utility) {
-            let process = Process()
-            let pipe = Pipe()
-            process.executableURL = URL(fileURLWithPath: binaryPath)
-            process.arguments = ["--version"]
-            process.environment = processEnvironment
-            process.standardInput = FileHandle.nullDevice
-            process.standardOutput = pipe
-            process.standardError = FileHandle.nullDevice
-            do { try process.run() } catch { return nil }
-            let timeout = DispatchWorkItem {
-                // 仅终止本次创建的探测进程；不查找或操作用户已经运行的 Pi 会话。
-                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-            }
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3, execute: timeout)
-            defer { timeout.cancel() }
-            process.waitUntilExit()
-            // 不等待包装器后代进程关闭管道，也不无限收集异常输出；大输出阻塞同样受上面的超时约束。
-            let descriptor = pipe.fileHandleForReading.fileDescriptor
-            guard fcntl(descriptor, F_SETFL, O_NONBLOCK) != -1, process.terminationStatus == 0,
-                  let data = try? pipe.fileHandleForReading.read(upToCount: 1025), data.count <= 1024,
-                  let output = String(data: data, encoding: .utf8) else { return nil }
-            return Self.validVersion(output)
-        }.value
+        // 与其他客户端共享探测超时和输出上限。Pi 保留专用 PATH，只接受标准输出中的合法版本号。
+        let output = await AgentDetectionProbe.run(binaryPath, arguments: ["--version"],
+                                                   environment: processEnvironment(binaryPath: binaryPath))
+        return output.flatMap(Self.validVersion)
     }
 
     private static func validVersion(_ output: String) -> String? {

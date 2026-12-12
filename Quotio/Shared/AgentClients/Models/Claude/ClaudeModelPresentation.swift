@@ -6,6 +6,41 @@ import Foundation
 /// Claude 的展示元数据规则，不参与模型选择、账号路由或请求 ID 的改写。
 /// 固定角色使用“平台/模型”，追加项使用“模型名称｜平台与账号／账号池”。
 nonisolated enum ClaudeModelPresentation {
+    /// 预览从草稿的角色映射构造，持久化从实际合并后的角色环境构造。
+    /// 两条路径共用角色链、上下文和平台规则。未能解析到字面请求时由 CLI 自行解释。
+    struct RoleProjection {
+        let selectors: [ModelSlot: String]
+        let availableModels: [AvailableModel]
+        let hints: [String: String]
+        func description(for selector: String) -> String? {
+            guard let request = ClaudeModelReference(selector).resolvingRoles(in: selectors) else { return nil }
+            return platformModel(request.selector, availableModels: availableModels, hints: hints)
+        }
+    }
+
+    static func roleModelKey(_ slot: ModelSlot) -> String {
+        "ANTHROPIC_DEFAULT_\(slot.envSuffix)_MODEL"
+    }
+
+    static func roleSelectors(in environment: [String: Any]) -> [ModelSlot: String] {
+        ModelSlot.allCases.reduce(into: [:]) { selectors, slot in
+            selectors[slot] = environment[roleModelKey(slot)] as? String
+        }
+    }
+
+    /// 磁盘说明仅可补充同一实际型号的归属，旧映射说明和冲突来源均不能作为证据。
+    static func rolePlatformHints(in environment: [String: Any]) -> [String: String] {
+        let selectors = roleSelectors(in: environment)
+        var platforms: [String: Set<String>] = [:]
+        for slot in selectors.keys {
+            guard let model = ClaudeModelReference(slot.rawValue).resolvingRoles(in: selectors)?.wireModelID,
+                  let platform = platformHint(model: model, description: environment[roleModelKey(slot) + "_DESCRIPTION"] as? String)
+            else { continue }
+            platforms[model, default: []].insert(platform)
+        }
+        return platforms.compactMapValues { $0.count == 1 ? $0.first : nil }
+    }
+
     static func platformSlug(_ value: String) -> String? {
         let raw = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !raw.isEmpty, !raw.contains("/"), !raw.contains("@"), !raw.contains(":"),
@@ -56,6 +91,25 @@ nonisolated enum ClaudeModelPresentation {
         case "antigravity": return ("Antigravity", ["Antigravity"])
         case "group": return ("路由组", ["routing group", "路由组"])
         default: return (raw.capitalized, [raw, raw.capitalized])
+        }
+    }
+
+    /// 终端发布菜单只写厂商。已确认注册来源优先，目录的展示归属可补缺；账号、路由协议和模型 ID 均不参与。
+    static func publishedVendor(for model: AvailableModel) -> String? {
+        let titles = Set((model.displaySource?.platforms ?? []).compactMap(publishedVendorTitle))
+        return titles.isEmpty ? model.displayPlatform.flatMap(publishedVendorTitle)
+            : titles.sorted().joined(separator: " / ")
+    }
+
+    private static func publishedVendorTitle(_ platform: String) -> String? {
+        guard let slug = platformSlug(platform)?.replacingOccurrences(of: "_", with: "-") else { return nil }
+        switch slug {
+        case "codex", "codex-oauth", "openai-codex", "openai-official-api-key": return "OpenAI"
+        case "openai-compatibility", "openai-compatible", "openai-compat", "group": return nil
+        case "zhipu": return platformNames(slug).title
+        default:
+            let title = ProviderDisplayName.normalize(slug)
+            return title.isEmpty ? nil : title
         }
     }
 

@@ -748,6 +748,13 @@ actor ManagementAPIClient {
 
     /// 当前会话的精确管理节点先证明客户端密钥列表。缺省、无效条目和会话替换都不能降级为无认证。
     func fetchCurrentLocalModelCatalog(isCurrent: @Sendable () async -> Bool) async throws -> [ModelCatalogEntry] {
+        try await fetchLocalModelSnapshot(menuKey: nil, isCurrent: isCurrent).entries
+    }
+
+    /// 目录和菜单共用一次真实请求。传入的菜单凭据只参与比对，绝不用于发请求或回退认证。
+    /// 公开目录、其他客户端的目录或部分响应均可按原规则浏览，但不能据此改写终端菜单。
+    func fetchLocalModelSnapshot(menuKey: String?, isCurrent: @Sendable () async -> Bool)
+        async throws -> (entries: [ModelCatalogEntry], canUpdateMenu: Bool) {
         guard var components = URLComponents(string: baseURL), components.scheme == "http",
               ["127.0.0.1", "localhost", "[::1]"].contains(components.host ?? ""),
               components.path == Self.managementPath, components.query == nil, components.fragment == nil,
@@ -763,7 +770,10 @@ actor ManagementAPIClient {
         guard await isCurrent() else { throw CancellationError() }
         guard let response = response as? HTTPURLResponse, response.url == url else { throw APIError.invalidResponse }
         guard response.statusCode == 200 else { throw APIError.httpError(response.statusCode) }
-        return try ModelCatalog.parse(data)
+        let entries = try ModelCatalog.parse(data)
+        let authorized = menuKey?.isEmpty == false && menuKey == keys.first && !entries.isEmpty
+            && ModelCatalog.isCompleteForMenu(data, entries: entries)
+        return (entries, authorized)
     }
 
     /// Get debug mode status

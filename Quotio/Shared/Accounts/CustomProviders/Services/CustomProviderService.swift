@@ -354,7 +354,7 @@ final class CustomProviderService {
         records.reduce(into: [:]) { $0[$1.id] = $1 }
     }
 
-    private static func v8Families(_ data: Data) throws -> [String: Any] {
+    nonisolated private static func v8Families(_ data: Data) throws -> [String: Any] {
         guard let yaml = String(data: data, encoding: .utf8), let root = try Yams.load(yaml: yaml) as? [String: Any] else {
             throw ManagementAPIClient.ProviderConfigError.conflict
         }
@@ -363,10 +363,10 @@ final class CustomProviderService {
         return families
     }
 
-    private static let v8ManagedFamilies = ["openai-compatibility", "claude", "gemini", "codex"]
+    nonisolated private static let v8ManagedFamilies = ["openai-compatibility", "claude", "gemini", "codex"]
     nonisolated private static let v8OwnerMarker = #" \(Quotio [0-9A-Fa-f-]{36}\)$"#
 
-    private static func v8OwnerID(_ group: [String: Any]) -> UUID? {
+    nonisolated private static func v8OwnerID(_ group: [String: Any]) -> UUID? {
         guard let name = group["name"] as? String else { return nil }
         return v8OwnerID(in: name, options: .regularExpression)
     }
@@ -379,6 +379,84 @@ final class CustomProviderService {
     nonisolated private static func v8OwnerID(in name: String, options: String.CompareOptions) -> UUID? {
         guard let range = name.range(of: v8OwnerMarker, options: options) else { return nil }
         return UUID(uuidString: String(name[range].dropFirst(" (Quotio ".count).dropLast()))
+    }
+
+    /// 从同一 CPA 管理 API 已接受的 v8 配置读取注册证据。仅对唯一管理标记、
+    /// 所属协议族及已配置密钥吻合的条目归因；注册投影离开此方法时不携带任何密钥。
+    nonisolated static func configuredModelRegistrations(yaml: String, providers: [CustomProvider]) throws
+        -> (registrations: [AgentModelSourceCatalog.Registration], checkedAccounts: Set<String>) {
+        let families = try v8Families(Data(yaml.utf8))
+        let groups = try v8ManagedFamilies.flatMap { family -> [(String, [String: Any])] in
+            guard let value = families[family] else { return [] }
+            guard let entries = value as? [[String: Any]] else { throw ManagementAPIClient.ProviderConfigError.conflict }
+            return entries.map { (family, $0) }
+        }
+        let ownedGroups = Dictionary(grouping: groups.compactMap { family, group in
+            v8OwnerID(group).map { (id: $0, family: family, group: group) }
+        }, by: \.id)
+        var checkedAccounts = Set<String>()
+        let registrations = providers.flatMap { provider -> [AgentModelSourceCatalog.Registration] in
+            let accountID = "configured:\(provider.id)"
+            let matches = ownedGroups[provider.id] ?? []
+            if matches.isEmpty || (matches.count == 1 && matches[0].group["disabled"] as? Bool == true) {
+                checkedAccounts.insert(accountID)
+                return []
+            }
+            guard provider.isEnabled, matches.count == 1, let match = matches.first,
+                  match.family == Self.v8Family(for: provider),
+                  let entries = match.group["keys"] as? [[String: Any]] else { return [] }
+            let group = match.group
+            let official = (provider.type == .openaiCompatibility || provider.type == .codexCompatibility)
+                && provider.isOfficialOpenAIEndpoint
+                && (group["base-url"] as? String).map(CustomProvider.isOfficialOpenAIEndpoint) == true
+            // 本地草稿可能已切换基址，但尚未被 CPA 接受。只读当前组的实际基址与协议。
+            if provider.isOfficialOpenAIEndpoint && !official { return [] }
+            if let base = group["base-url"] as? String, !official, base != provider.cpaBaseURL { return [] }
+
+            let platform = official ? "OpenAI Official API Key" : provider.type.displayName
+            // 账号管理用连接 UUID 和名称展示，一条连接的多把 Key 仍归同一组。
+            let account = AvailableModel.AccountRegistration(id: accountID, name: provider.name,
+                                                             platform: platform)
+            let prefix = group["prefix"] as? String ?? ""
+            // 动态列表、重复密钥或未经确认的覆盖策略只给正向投影，不能反推某个 ID 已经不提供。
+            var checked = true
+            let registrations = provider.apiKeys.compactMap { key -> AgentModelSourceCatalog.Registration? in
+                let owned = entries.filter { $0["api-key"] as? String == key.apiKey }
+                guard !key.apiKey.isEmpty, owned.count <= 1 else { checked = false; return nil }
+                guard let entry = owned.first, entry["disabled"] as? Bool != true else { return nil }
+                if official {
+                    // 自定义 Host／Authorization 会改变上游身份，不能当作已核实的官方 Key。
+                    let overrideNames = Array(((group["headers"] as? [String: String]) ?? [:]).keys)
+                        + Array(((entry["headers"] as? [String: String]) ?? [:]).keys)
+                    guard !overrideNames.contains(where: { ["host", "authorization"].contains($0.lowercased()) }) else {
+                        checked = false
+                        return nil
+                    }
+                }
+                let groupExclusions = group["excluded-models"] as? [String] ?? []
+                let keyExclusions = entry["excluded-models"] as? [String] ?? []
+                // 有额外排除策略时保留未知，避免以同名的另一注册反推当前密钥可用。
+                guard groupExclusions.isEmpty, keyExclusions.isEmpty else { checked = false; return nil }
+                let groupModels = group["models"] as? [[String: Any]] ?? []
+                let keyModels = entry["models"] as? [[String: Any]] ?? []
+                let rows = keyModels.isEmpty ? groupModels : keyModels
+                let models = rows.flatMap { row -> [AuthFileModelInfo] in
+                    guard let name = row["name"] as? String, !name.isEmpty else { return [] }
+                    let alias = row["alias"] as? String ?? ""
+                    let selector = alias.isEmpty ? name : alias
+                    // 仅投影注册给客户端的别名；前缀形式仍须与 /v1/models 精确匹配。
+                    let selectors = prefix.isEmpty ? [selector] : ["\(prefix)/\(selector)"]
+                    return selectors.map { .init(id: $0, ownedBy: nil, type: nil, displayName: row["display-name"] as? String) }
+                }
+                if rows.isEmpty || models.count != rows.count { checked = false }
+                guard !models.isEmpty else { return nil }
+                return .init(credentialID: "configured:\(provider.id):\(key.id)", platform: platform,
+                             account: nil, models: models, accountRegistration: account)
+            }
+            if checked { checkedAccounts.insert(accountID) }
+            return registrations
+        }
+        return (registrations, checkedAccounts)
     }
 
     private static func v8MarkedGroupFingerprints(in families: [String: Any]) throws -> [UUID: [String]] {
@@ -486,7 +564,7 @@ final class CustomProviderService {
             } else {
                 keys = groups.compactMap { $0["api-key"] as? String }
             }
-            result[v8Family(for: type), default: []].formUnion(keys)
+            result[Self.v8Family(for: type), default: []].formUnion(keys)
         }
         return result
     }
@@ -526,7 +604,7 @@ final class CustomProviderService {
         var departingLegacyKeys: [String: Set<String>] = [:]
         var protocolMigrations: [CPAModelAliasService.ProtocolMigration] = []
         for provider in managedProviders where provider.type == .openaiCompatibility || provider.type == .codexCompatibility {
-            let target = v8Family(for: provider)
+            let target = Self.v8Family(for: provider)
             let source = target == "codex" ? "openai-compatibility" : "codex"
             let sourceGroups = families[source] as? [[String: Any]] ?? []
             var sources = sourceGroups.filter { ownerID($0) == provider.id }
@@ -577,7 +655,7 @@ final class CustomProviderService {
                       let id = ownerID(group),
                       previouslySynced[id] != nil || managedProviders.contains(where: { $0.id == id }),
                       !managedProviders.contains(where: {
-                          v8Family(for: $0) == family && $0.id == id
+                          Self.v8Family(for: $0) == family && $0.id == id
                       }) else {
                     groups.append(group)
                     continue
@@ -615,7 +693,7 @@ final class CustomProviderService {
             // 本地对象在服务停止期间被删除或移走了单条密钥，旧 Quotio 区块仍可能
             // 在官方迁移后生成有效分组。只从唯一匹配的未标记组撤销这些旧密钥；
             // 若同一密钥出现于多个组，归属有歧义，宁可中止迁移也不能误删手工凭据。
-            let configuredKeys = Set(managedProviders.filter { v8Family(for: $0) == family }
+            let configuredKeys = Set(managedProviders.filter { Self.v8Family(for: $0) == family }
                 .flatMap { $0.apiKeys.map(\.apiKey) })
             let orphanedKeys = (legacyOwnedKeys[family] ?? []).union(departingLegacyKeys[family] ?? []).subtracting(configuredKeys)
             var emptiedOrphanIndices = Set<Int>()
@@ -640,7 +718,7 @@ final class CustomProviderService {
             var claimedLegacyIndices = Set<Int>()
             var mergedLegacyIndices = Set<Int>()
 
-            for provider in managedProviders where v8Family(for: provider) == family {
+            for provider in managedProviders where Self.v8Family(for: provider) == family {
                 let markedName = managedName(for: provider)
                 let markedMatch = groups.firstIndex {
                     ($0["name"] as? String ?? "").hasSuffix("(Quotio \(provider.id.uuidString))")
@@ -786,6 +864,7 @@ final class CustomProviderService {
                 }
                 // 首次接管旧组时，模型中的额外条目可能是用户手工添加的，故不凭空删除。
                 // 已标记组只清理上次快照记录的模型，保留其它模型及其高级字段。
+                // 明确选空由表单草稿拒绝；迁移旧配置时仍保留原来的无列表语义。
                 if models.isEmpty { group.removeValue(forKey: "models") }
                 else { group["models"] = models }
 
@@ -823,14 +902,26 @@ final class CustomProviderService {
         )
     }
 
-    /// 观测限于已知单组增删的真实目录变化，不声称已确认某一凭据或该选择器为独占路由。
-    struct V8CatalogObservation {
-        let selectors: Set<String>
-        let isAddition: Bool
+    /// 只观察已确认单组引起的选择器变化；公共目录无法区分共享选择器的具体路由账号。
+    struct V8CatalogObservation: Sendable {
+        let providerID: UUID
+        let added: Set<String>
+        let removed: Set<String>
 
-        func matches(_ catalog: Set<String>, beforeWrite: Bool) -> Bool {
-            (isAddition != beforeWrite) ? selectors.isSubset(of: catalog) : selectors.isDisjoint(with: catalog)
+        /// 其他账号的正向证据可立即确认共享。其余移除项须逐个确认消失或有其余启用账号注册。
+        func expectation(before: Set<String>?, priorAccounts: [String: Set<String>] = [:]) -> ModelCatalog.ExpectedRegistrationChanges {
+            let editedAccountID = "configured:\(providerID)"
+            let otherAccounts = priorAccounts.compactMapValues { accounts -> Set<String>? in
+                let others = accounts.subtracting([editedAccountID])
+                return others.isEmpty ? nil : others
+            }.filter { removed.contains($0.key) }
+            let hasVisibleDelta = before.map {
+                !added.isSubset(of: $0) || !removed.subtracting(otherAccounts.keys).isDisjoint(with: $0)
+            } ?? false
+            return .init(present: added, absent: removed, hasVisibleDelta: hasVisibleDelta,
+                         editedAccountID: editedAccountID, priorAccounts: otherAccounts)
         }
+
     }
 
     func v8CatalogObservation(source: Data, patch: Data) -> V8CatalogObservation? {
@@ -841,36 +932,44 @@ final class CustomProviderService {
               let family = changes.keys.first, ["openai-compatibility", "claude", "codex"].contains(family),
               let next = changes[family] as? [[String: Any]] else { return nil }
         let previous = (before["api-keys"] as? [String: Any])?[family] as? [[String: Any]] ?? []
-        let addition = next.count == previous.count + 1
-        guard addition || previous.count == next.count + 1 else { return nil }
-        let larger = addition ? next : previous
-        let smaller = addition ? previous : next
-        let unchanged = (try? JSONSerialization.data(withJSONObject: smaller, options: [.sortedKeys]))
-        guard let unchanged else { return nil }
-        let candidates = larger.indices.filter { index in
-            guard let name = larger[index]["name"] as? String,
-                  name.range(of: #" \(Quotio [0-9A-Fa-f-]{36}\)$"#, options: .regularExpression) != nil,
-                  ((larger[index]["keys"] as? [[String: Any]])?.count == 1),
-                  larger[index]["disabled"] as? Bool != true,
-                  larger.filter({ ($0["name"] as? String)?.caseInsensitiveCompare(name) == .orderedSame }).count == 1
-            else { return false }
-            var retained = larger
-            retained.remove(at: index)
-            return (try? JSONSerialization.data(withJSONObject: retained, options: [.sortedKeys])) == unchanged
+        func split(_ groups: [[String: Any]], id: UUID) -> (group: [String: Any]?, other: Data)? {
+            let matching = groups.filter { Self.v8OwnerID($0) == id }
+            guard matching.count <= 1,
+                  let other = try? JSONSerialization.data(withJSONObject: groups.filter { Self.v8OwnerID($0) != id },
+                                                           options: [.sortedKeys]) else { return nil }
+            return (matching.first, other)
         }
-        guard candidates.count == 1, let index = candidates.first,
-              let models = larger[index]["models"] as? [[String: Any]], !models.isEmpty else { return nil }
-        let prefix = larger[index]["prefix"] as? String ?? ""
-        guard prefix.isEmpty || family == "claude" else { return nil }
-        let selectors = models.compactMap { row -> String? in
-            let alias = row["alias"] as? String
-            return (alias?.isEmpty == false ? alias : row["name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        func selectors(_ group: [String: Any]?, among groups: [[String: Any]]) -> Set<String>? {
+            guard let group else { return [] }
+            guard let name = group["name"] as? String,
+                  groups.filter({ ($0["name"] as? String)?.caseInsensitiveCompare(name) == .orderedSame }).count == 1,
+                  let keys = group["keys"] as? [[String: Any]], !keys.isEmpty,
+                  (group["excluded-models"] as? [String] ?? []).isEmpty,
+                  keys.allSatisfy({ ($0["models"] as? [[String: Any]] ?? []).isEmpty
+                      && ($0["excluded-models"] as? [String] ?? []).isEmpty }) else { return nil }
+            if group["disabled"] as? Bool == true || keys.allSatisfy({ $0["disabled"] as? Bool == true }) { return [] }
+            let prefix = group["prefix"] as? String ?? ""
+            guard prefix.isEmpty || family == "claude",
+                  let models = group["models"] as? [[String: Any]], !models.isEmpty else { return nil }
+            var result = Set<String>()
+            for row in models {
+                let alias = row["alias"] as? String
+                guard let selector = alias?.isEmpty == false ? alias : row["name"] as? String,
+                      !selector.isEmpty else { return nil }
+                result.insert(selector)
+                // Claude 组可注册裸 ID 和前缀 ID；两者均由实际 /v1/models 读回确认。
+                if !prefix.isEmpty { result.insert("\(prefix)/\(selector)") }
+            }
+            return result
         }
-        guard selectors.count == models.count else { return nil }
-        // OpenAI 官方 Key 可经 codex 执行器注册；执行器名不是模型前缀。
-        // Claude/GLM 的两个选择器都须实际从目录得到验证；这里的预期不会过滤目录，也不用于删除凭据。
-        let namespaced = prefix.isEmpty ? [] : selectors.map { "\(prefix)/\($0)" }
-        return V8CatalogObservation(selectors: Set(selectors + namespaced), isAddition: addition)
+        let ids = Set((previous + next).compactMap(Self.v8OwnerID))
+        let candidates = ids.compactMap { id -> V8CatalogObservation? in
+            guard let prior = split(previous, id: id), let update = split(next, id: id), prior.other == update.other,
+                  let oldIDs = selectors(prior.group, among: previous), let newIDs = selectors(update.group, among: next),
+                  oldIDs != newIDs else { return nil }
+            return V8CatalogObservation(providerID: id, added: newIDs.subtracting(oldIDs), removed: oldIDs.subtracting(newIDs))
+        }
+        return candidates.count == 1 ? candidates.first : nil
     }
 
     private func managedName(for provider: CustomProvider) -> String {
@@ -886,7 +985,7 @@ final class CustomProviderService {
               let families = root["api-keys"] as? [String: Any] else { return [:] }
         // 首次升级尚未迁移时仍读取旧通道的权重；只读候选同时有两个归属组时继续拒绝歧义。
         let candidateFamilies = provider.type == .openaiCompatibility || provider.type == .codexCompatibility
-            ? Set(["openai-compatibility", "codex"]) : Set([v8Family(for: provider.type)])
+            ? Set(["openai-compatibility", "codex"]) : Set([Self.v8Family(for: provider.type)])
         let groups = candidateFamilies.flatMap { families[$0] as? [[String: Any]] ?? [] }
         let marked = groups.filter { $0["name"] as? String == managedName(for: provider) }
         let candidates = marked.isEmpty ? groups.filter { group in
@@ -910,7 +1009,7 @@ final class CustomProviderService {
     }
 
     /// 把 UI 保留的服务商类型映射到 CPA 8 的凭据族；GLM、ClinePass 与主流 OpenAI 兼容平台使用 openai-compatibility 执行器。
-    private func v8Family(for type: CustomProviderType) -> String {
+    nonisolated private static func v8Family(for type: CustomProviderType) -> String {
         switch type {
         case .claudeCompatibility: return "claude"
         case .geminiCompatibility: return "gemini"
@@ -923,7 +1022,7 @@ final class CustomProviderService {
 
     /// 官方 OpenAI Key 使用 CPA 现有 Responses 执行器，避免 Anthropic max_tokens 被原样送入 Chat API。
     /// 界面类型和持久账号 ID 不变，通用第三方默认仍走旧执行器；用户可明确覆盖以兼容旧型号。
-    private func v8Family(for provider: CustomProvider) -> String {
+    nonisolated private static func v8Family(for provider: CustomProvider) -> String {
         provider.type == .openaiCompatibility && provider.usesResponsesAPI ? "codex" : v8Family(for: provider.type)
     }
 
@@ -960,6 +1059,8 @@ final class CustomProviderService {
                 baseURL: CustomProvider.officialOpenAIBaseURL, apiKey: key, session: session, verifiesCredential: true)
         } catch let error as CustomProviderTestError {
             throw error
+        } catch let error as URLError where error.code == .timedOut {
+            throw URLError(.timedOut)
         } catch {
             // 传输及解码错误的内部详情不进入界面，避免暴露可能含认证数据的请求或响应字段。
             throw CustomProviderTestError.invalidResponse
@@ -986,15 +1087,58 @@ final class CustomProviderService {
         return ModelCatalog.agentSetupModels(from: try ModelCatalog.parse(data))
     }
 
-    /// 刷新只追加新发现的上游身份，已有 UUID、别名、思考预算和旧型号保持不变。
-    /// CPA 必须显式注册 models；用户可在弹窗删除不需要的条目，不能把空目录当作删除旧配置。
-    static func mergingProviderModels(_ existing: [ModelMapping], catalog: [AvailableModel]) -> [ModelMapping] {
-        var output = existing
-        var names = Set(existing.map(\.name))
-        for model in catalog where !model.id.isEmpty && names.insert(model.id).inserted {
-            output.append(ModelMapping(name: model.id, alias: model.id))
+    /// 通用表单的兼容目录允许旧端点的 models 封套、Gemini 查询鉴权和自定义头。
+    /// 未识别的成功正文仍可通过连接探测，但不能被当作空目录。
+    static func fetchCompatibleProviderModels(providerType: CustomProviderType, baseURL: String, apiKey: String,
+                                              headers: [CustomHeader]) async throws -> [AvailableModel] {
+        struct Catalog: Decodable {
+            struct Item: Decodable {
+                let id: String
+                let name: String?
+                let owned_by: String?
+            }
+            let data: [Item]?
+            let models: [Item]?
         }
-        return output
+        let data = try await compatibleModelsResponse(providerType: providerType, baseURL: baseURL,
+                                                      apiKey: apiKey, headers: headers, requiresDirectory: true)
+        let catalog = try JSONDecoder().decode(Catalog.self, from: data)
+        guard let items = catalog.data ?? catalog.models else { throw CustomProviderTestError.invalidResponse }
+        return items.map { AvailableModel(id: $0.id, name: $0.name ?? $0.id,
+                                         provider: $0.owned_by ?? "unknown", isDefault: false) }
+    }
+
+    static func probeCompatibleProvider(providerType: CustomProviderType, baseURL: String, apiKey: String,
+                                        headers: [CustomHeader]) async throws {
+        _ = try await compatibleModelsResponse(providerType: providerType, baseURL: baseURL,
+                                               apiKey: apiKey, headers: headers, requiresDirectory: false)
+    }
+
+    private static func compatibleModelsResponse(providerType: CustomProviderType, baseURL: String, apiKey: String,
+                                                 headers: [CustomHeader], requiresDirectory: Bool) async throws -> Data {
+        guard let url = makeModelsURL(baseURL: baseURL, providerType: providerType) else {
+            throw CustomProviderTestError.invalidURL
+        }
+        var request = URLRequest(url: url, timeoutInterval: 15)
+        if providerType == .geminiCompatibility {
+            var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            components?.queryItems = [URLQueryItem(name: "key", value: apiKey)]
+            request.url = components?.url ?? url
+        } else {
+            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+            if providerType == .claudeCompatibility {
+                request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+            }
+        }
+        request.applyCustomHeaders(headers)
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw CustomProviderTestError.invalidResponse }
+        if requiresDirectory ? http.statusCode == 200 : (200..<300).contains(http.statusCode) { return data }
+        switch http.statusCode {
+        case 401, 403: throw CustomProviderTestError.unauthorized
+        case 404: throw CustomProviderTestError.endpointNotFound
+        default: throw CustomProviderTestError.serverError(http.statusCode, "HTTP \(http.statusCode)")
+        }
     }
 
     /// 统一的服务商连接性测试：向目标服务商的模型列表接口发起轻量探测，返回连通性与响应延迟。

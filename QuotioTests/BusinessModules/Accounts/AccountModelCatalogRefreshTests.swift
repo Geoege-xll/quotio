@@ -30,14 +30,16 @@ final class AccountModelCatalogRefreshTests: XCTestCase {
         defaults.set(OperatingMode.localProxy.rawValue, forKey: "operatingMode")
         let mode = OperatingModeManager(defaults: defaults)
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        // 测试管理器不初始化系统钥匙串或真实代理的配置目录；响应仍走下方离线注入。
+        let manager = CLIProxyManager(testingDirectory: directory)
         let root = QuotaViewModel(directAuthService: DirectAuthFileService(authDirectory: directory),
             startsBackgroundServices: false, modeManager: mode, menuBarSettings: MenuBarSettingsManager(defaults: defaults),
             refreshSettings: RefreshSettingsManager(defaults: defaults), warmupSettings: WarmupSettingsManager(defaults: defaults),
-            notificationManager: NotificationManager(testDefaults: defaults, notificationSink: { _ in }))
+            notificationManager: NotificationManager(testDefaults: defaults, notificationSink: { _ in }),
+            proxyManager: manager)
         root.customProvidersForTesting = []
         // refreshData 保持生产路径，但最近刷新时间阻止其创建额外额度取数 Task。
         root.recordQuotaRefreshStart()
-        let manager = root.proxyManager, oldStatus = manager.proxyStatus, oldSession = manager.runtimeSessionID
         manager.setRuntimeStateForTesting(running: true, sessionID: UUID())
         let host = UUID().uuidString.lowercased() + ".invalid"
         let state = LifecycleHTTPState { request, _ in
@@ -76,7 +78,7 @@ final class AccountModelCatalogRefreshTests: XCTestCase {
         let oldDisabled = UserDefaults.standard.stringArray(forKey: "persisted.disabledAuthFiles")
         addTeardownBlock { @MainActor in
             root.stopQuotaAutoRefresh()
-            manager.setRuntimeStateForTesting(running: oldStatus.running, sessionID: oldSession)
+            manager.setRuntimeStateForTesting(running: false, sessionID: UUID())
             await client.invalidate()
             LifecycleHTTPProtocol.remove(host: host)
             defaults.removePersistentDomain(forName: suite)
@@ -91,6 +93,127 @@ final class AccountModelCatalogRefreshTests: XCTestCase {
         let loaded = await setup.loadModels()
         XCTAssertTrue(loaded)
         return Fixture(root: root, setup: setup, catalog: catalog, state: state, mode: mode, disabled: disabled, enabled: enabled)
+    }
+
+    /// 真实文件事务只接触临时用户目录。回环地址与生产校验一致，所有流量由协议夹具拦截，
+    /// 让账号注册、普通目录和已保存的菜单可以分别变化，避免仅测合并函数而遗漏刷新入口。
+    private func publishedMenu(_ f: Fixture, token: String = "fixture-client-key", managed: Bool = true,
+                               catalog: String = #"{"data":[{"id":"gpt-6.3-astra","owned_by":"openai"}]}"#,
+                               gate: LifecycleHTTPResponseGate? = nil, started: XCTestExpectation? = nil)
+        throws -> (file: URL, state: LifecycleHTTPState) {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let file = home.appendingPathComponent(".claude/settings.json")
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: home) }
+        let url = f.root.proxyManager.baseURL
+        let source = try XCTUnwrap(ClaudePublishedMenu.source(url: url, token: token, apiKey: nil))
+        let old = ["model": "withdrawn", "label": "Retired"]
+        let manual = ["model": "personal", "description": "My description"]
+        let role = ["model": "opus", "label": "Opus"]
+        var settings: [String: Any] = [
+            "env": ["ANTHROPIC_BASE_URL": url, "ANTHROPIC_AUTH_TOKEN": token, "ANTHROPIC_DEFAULT_OPUS_MODEL": "assigned"],
+            "model": "personal", "modelPicker": ["replaceBuiltInOptions": true, "options": [role, old, manual]]
+        ]
+        if managed {
+            settings = ClaudePublishedMenu.recording(in: settings, source: source,
+                rows: ["withdrawn": try ClaudePublishedMenu.fingerprint(old)])
+        }
+        try JSONSerialization.data(withJSONObject: settings).write(to: file)
+        let state = LifecycleHTTPState { request, _ in
+            switch request.url?.path {
+            case "/v8/management/config/access/api-keys": return .reply(#"["fixture-client-key"]"#)
+            case "/v8/management/credentials":
+                return .reply(#"{"files":[{"name":"test.json","provider":"codex","source":"file"}]}"#)
+            case "/v8/management/credentials/models": return .reply(#"{"models":[{"id":"gpt-6.3-astra"}]}"#)
+            case "/v1/models":
+                XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer fixture-client-key")
+                if let gate { started?.fulfill(); return .deferred(gate) }
+                return .reply(catalog)
+            default: return .fail(.unsupportedURL)
+            }
+        }
+        let host = "127.0.0.1"
+        LifecycleHTTPProtocol.register(state, host: host)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [LifecycleHTTPProtocol.self]
+        let client = ManagementAPIClient(baseURL: ManagementAPIClient.managementURL(for: url),
+            authKey: "fixture-management-key", configuration: configuration)
+        addTeardownBlock { await client.invalidate(); LifecycleHTTPProtocol.remove(host: host) }
+        f.root.setAuthImportClientForTesting(client)
+        f.root.apiKeys = ["fixture-client-key"]
+        let setup = AgentSetupViewModel(configurationService: AgentConfigurationService(homeDirectory: home))
+        setup.setup(proxyManager: f.root.proxyManager, quotaViewModel: f.root)
+        f.root.setAgentSetupViewModelForTesting(setup)
+        return (file, state)
+    }
+
+    func testDashboardRefreshReconcilesPublishedRowsOnceWithoutChangingRolesOrManualItems() async throws {
+        let f = try await fixture()
+        let (file, state) = try publishedMenu(f)
+        await f.root.refreshDashboardModels()
+        XCTAssertEqual(f.root.modelCatalog.entries.map(\.id), ["gpt-6.3-astra"])
+        XCTAssertEqual(state.requests.filter { $0.url.path == "/v1/models" }.count, 1)
+        let data = try Data(contentsOf: file)
+        let settings = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let rows = try XCTUnwrap((settings["modelPicker"] as? [String: Any])?["options"] as? [[String: Any]])
+        XCTAssertEqual(rows.compactMap { $0["model"] as? String }, ["opus", "personal", "gpt-6.3-astra"])
+        XCTAssertEqual(rows.last?["description"] as? String, "OpenAI")
+        XCTAssertEqual(rows.first { $0["model"] as? String == "personal" }?["description"] as? String, "My description")
+        XCTAssertEqual(settings["model"] as? String, "personal")
+        XCTAssertEqual((settings["env"] as? [String: String])?["ANTHROPIC_DEFAULT_OPUS_MODEL"], "assigned")
+        await f.root.refreshDashboardModels()
+        XCTAssertEqual(try Data(contentsOf: file), data)
+    }
+
+    func testAccountChangeUpdatesPublishedMenuWithoutOpeningDashboardOnlyAfterConfirmation() async throws {
+        let f = try await fixture()
+        let (file, _) = try publishedMenu(f)
+        let before = try Data(contentsOf: file)
+        for id in ["still-missing", "gpt-6.3-astra"] {
+            let receipt = try XCTUnwrap(f.root.invalidateModelsAfterCPAAccountChange(source: f.root.refreshContext()))
+            let expected = ModelCatalog.ExpectedRegistrationChanges(present: [id], absent: [], hasVisibleDelta: true)
+            await f.root.refreshModelsAfterCPAAccountChange(receipt, expecting: expected)
+            XCTAssertEqual(try Data(contentsOf: file) == before, id == "still-missing")
+            XCTAssertFalse(f.root.modelCatalog.hasCompletedFetch)
+        }
+    }
+
+    func testIncompleteOrUnownedDirectoryNeverChangesPublishedMenu() async throws {
+        for (token, managed, json) in [
+            ("fixture-client-key", true, #"{"data":[{"id":"gpt-6.3-astra"}],"has_more":true}"#),
+            ("fixture-client-key", true, #"{"data":[]}"#),
+            ("fixture-client-key", true, #"{"data":[{"id":"unconfirmed"}]}"#),
+            ("fixture-client-key", false, #"{"data":[{"id":"gpt-6.3-astra"}]}"#),
+            ("different-client", true, #"{"data":[{"id":"gpt-6.3-astra"}]}"#)
+        ] {
+            let f = try await fixture()
+            let (file, _) = try publishedMenu(f, token: token, managed: managed, catalog: json)
+            let before = try Data(contentsOf: file)
+            await f.root.refreshDashboardModels()
+            XCTAssertTrue(f.root.modelCatalog.hasCompletedFetch)
+            XCTAssertFalse(f.root.modelCatalog.lastFetchFailed)
+            XCTAssertEqual(try Data(contentsOf: file), before)
+        }
+    }
+
+    func testOpeningDraftOrReplacingSessionDuringRefreshRevokesMenuWrite() async throws {
+        for opensDraft in [true, false] {
+            let f = try await fixture()
+            let gate = LifecycleHTTPResponseGate()
+            let started = expectation(description: "等待目录响应")
+            let (file, _) = try publishedMenu(f, gate: gate, started: started)
+            let before = try Data(contentsOf: file)
+            let refresh = Task { await f.root.refreshDashboardModels() }
+            await fulfillment(of: [started], timeout: 3)
+            if opensDraft {
+                f.root.agentSetupViewModel.selectedAgent = .claudeCode
+            } else {
+                f.root.proxyManager.setRuntimeStateForTesting(running: true, sessionID: UUID())
+            }
+            gate.release(.reply(#"{"data":[{"id":"gpt-6.3-astra"}]}"#))
+            await refresh.value
+            XCTAssertEqual(try Data(contentsOf: file), before)
+        }
     }
 
     func testDisableAndEnableReloadCatalogAndRetainSharedModelAndOldSelection() async throws {
@@ -112,6 +235,25 @@ final class AccountModelCatalogRefreshTests: XCTestCase {
         }
         XCTAssertEqual(bodies.compactMap { $0["disabled"] as? Bool }, [true, false])
         XCTAssertNil(f.root.errorMessage)
+    }
+
+    func testProviderRefreshNeverPublishesSnapshotThatHasNotConverged() async throws {
+        let f = try await fixture()
+        f.setup.proxyManager = f.root.proxyManager
+        f.root.apiKeys = ["fixture-client-key"]
+        let changes = ModelCatalog.ExpectedRegistrationChanges(present: ["shared-model", "exclusive-model"],
+                                                               absent: [], hasVisibleDelta: true)
+        let stale = try XCTUnwrap(f.root.invalidateModelsAfterCPAAccountChange(source: f.root.refreshContext()))
+        await f.root.refreshModelsAfterCPAAccountChange(stale, expecting: changes)
+        XCTAssertTrue(f.setup.currentModelCandidates.isEmpty, "首个旧目录仍缺少刚恢复的独占 ID")
+        XCTAssertNil(f.setup.currentModelCatalogRevision)
+        XCTAssertEqual(f.setup.currentConfiguration?.codexModel, "exclusive-model")
+
+        let settled = try XCTUnwrap(f.root.invalidateModelsAfterCPAAccountChange(source: f.root.refreshContext()))
+        await f.root.refreshModelsAfterCPAAccountChange(settled, expecting: changes)
+        XCTAssertEqual(Set(f.setup.currentModelCandidates.map(\.id)), ["shared-model", "exclusive-model"])
+        XCTAssertNotNil(f.setup.currentModelCatalogRevision)
+        XCTAssertEqual(f.setup.currentConfiguration?.codexModel, "exclusive-model")
     }
 
     func testFailedToggleDoesNotInvalidateOrReloadCurrentDirectory() async throws {

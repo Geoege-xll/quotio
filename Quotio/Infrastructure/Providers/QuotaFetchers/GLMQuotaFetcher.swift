@@ -186,8 +186,10 @@ actor GLMQuotaFetcher {
             } else if kind == "TIME_LIMIT",
                       let used = limit.currentValue,
                       let quotaLimit = limit.usage,
-                      used >= 0,
-                      quotaLimit >= 0 {
+                      used >= 0, quotaLimit >= 0,
+                      // 搜索次数无法表示为整数时仅跳过该窗口，保留同一响应的其他额度。
+                      let usedCount = Int(exactly: used.rounded(.towardZero)),
+                      let limitCount = Int(exactly: quotaLimit.rounded(.towardZero)) {
                 let remainingPercent = quotaLimit > 0 ? max(0, min(100, (quotaLimit - used) / quotaLimit * 100)) : 0
                 models.append(ModelQuota(
                     name: "zai-web-searches",
@@ -198,8 +200,8 @@ actor GLMQuotaFetcher {
                         limit: quotaLimit,
                         unit: .searches
                     ),
-                    used: Int(used),
-                    limit: Int(quotaLimit)
+                    used: usedCount,
+                    limit: limitCount
                 ))
             }
         }

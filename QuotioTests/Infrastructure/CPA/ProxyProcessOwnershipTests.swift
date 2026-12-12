@@ -43,6 +43,49 @@ final class ProxyProcessOwnershipTests: XCTestCase {
     }
 
     #if DEBUG
+    func testStorageUsesSameUserDirectoryWhenSystemLookupIsEmpty() {
+        let home = URL(fileURLWithPath: "/fixture/home")
+        let custom = home.appendingPathComponent("Custom")
+        XCTAssertEqual(ProxyStorageManager.quotioDirectory(applicationSupport: nil, home: home).path,
+                       "/fixture/home/Library/Application Support/Quotio")
+        XCTAssertEqual(ProxyStorageManager.quotioDirectory(applicationSupport: custom, home: home).path,
+                       "/fixture/home/Custom/Quotio")
+    }
+
+    func testConfigurationFailureStopsStartupAndAllowsRetryWithoutOverwritingExistingConfig() async throws {
+        // 用同名普通文件模拟目录不可用，无需修改系统权限、启动实际 CPA 或读取本机钥匙串。
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let blocked = root.appendingPathComponent("config")
+        try Data("keep".utf8).write(to: blocked)
+        let manager = CLIProxyManager(testingDirectory: blocked)
+        let initialSession = manager.runtimeSessionID
+        do {
+            try await manager.start()
+            XCTFail("配置目录不可写时不能进入启动流程")
+        } catch ProxyError.storageUnavailable {}
+        XCTAssertEqual(manager.lastError, ProxyError.storageUnavailable.localizedDescription)
+        XCTAssertEqual(manager.runtimeSessionID, initialSession)
+        XCTAssertFalse(manager.proxyStatus.running)
+        XCTAssertEqual(try Data(contentsOf: blocked), Data("keep".utf8))
+
+        try FileManager.default.removeItem(at: blocked)
+        try manager.prepareConfiguration()
+        XCTAssertNil(manager.lastError)
+        let config = URL(fileURLWithPath: manager.configPath)
+        let attributes = try FileManager.default.attributesOfItem(atPath: config.path)
+        XCTAssertEqual(attributes[.posixPermissions] as? Int, 0o600)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: manager.authDir))
+        let existing = Data("# preserve\nconfig-version: 8\n".utf8)
+        try existing.write(to: config)
+        try manager.prepareConfiguration()
+        XCTAssertEqual(try Data(contentsOf: config), existing)
+        try FileManager.default.removeItem(at: config)
+        try FileManager.default.createDirectory(at: config, withIntermediateDirectories: false)
+        XCTAssertThrowsError(try manager.prepareConfiguration())
+    }
+
     func testStopKeepsOwnedProcessAliveUntilManagementCleanupFinishes() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let manager = CLIProxyManager(testingDirectory: directory)

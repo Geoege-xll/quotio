@@ -15,7 +15,7 @@ nonisolated enum ClaudeCatalogOwnership {
         }
         // 兼容已经生成的旧菜单：只认完整、有效的旧标记，不从模型名称或菜单相似度猜归属。
         guard let fields = settings["modelPicker"] as? [String: Any],
-              fields["quotioManaged"] as? Bool == true,
+              boolean(fields["quotioManaged"]) == true,
               integerVersion(fields["quotioCatalogVersion"]) == 1,
               let source = fields["quotioCatalogSource"] as? String, !source.isEmpty else { return nil }
         return source
@@ -90,9 +90,10 @@ nonisolated enum ClaudeCatalogOwnership {
     }
 }
 
-/// 新发布协议只登记本轮追加的整行指纹；旧版本的整菜单标记不能证明任何一行归属。
+/// 新发布协议按完整行核对归属。只有显式应用才可按旧版同源菜单策略建立首批行记录。
 nonisolated enum ClaudePublishedMenu {
     static let key = "publishedRows"
+    private static let vendorRowsKey = "generatedVendorRows"
 
     static func source(url: String, token: String, apiKey: String?) -> String? {
         guard let endpoint = ModelCatalogClient.claudeModelsURL(baseURL: url),
@@ -103,6 +104,7 @@ nonisolated enum ClaudePublishedMenu {
 
     static func source(in settings: [String: Any]) -> String? {
         guard let env = settings["env"] as? [String: Any], let url = env["ANTHROPIC_BASE_URL"] as? String,
+              ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"].allSatisfy({ env[$0] == nil || env[$0] is String }),
               settings["apiKeyHelper"] == nil, env["ANTHROPIC_CUSTOM_HEADERS"] == nil else { return nil }
         return source(url: url, token: env["ANTHROPIC_AUTH_TOKEN"] as? String ?? "",
                       apiKey: env["ANTHROPIC_API_KEY"] as? String)
@@ -118,7 +120,8 @@ nonisolated enum ClaudePublishedMenu {
         guard let root = settings[ClaudeCatalogOwnership.rootKey] as? [String: Any],
               let marker = root[key] as? [String: Any],
               let version = marker["version"] as? NSNumber, CFGetTypeID(version) != CFBooleanGetTypeID(),
-              version.stringValue == "1", marker["source"] is String, marker["rows"] is [String: String] else { return nil }
+              version.stringValue == "1", marker["source"] is String, marker["rows"] is [String: String],
+              marker[vendorRowsKey] == nil || marker[vendorRowsKey] is [String: [String]] else { return nil }
         return marker
     }
 
@@ -128,29 +131,237 @@ nonisolated enum ClaudePublishedMenu {
         return marker["rows"] as? [String: String]
     }
 
-    static func recording(in settings: [String: Any], source: String, rows: [String: String]) -> [String: Any] {
+    static func hasMarker(in settings: [String: Any]) -> Bool {
+        (settings[ClaudeCatalogOwnership.rootKey] as? [String: Any])?[key] != nil
+    }
+
+    /// 旧标记仅绑定 Bearer 凭据。存在未记入旧标记的独立 API key 时，不能据此认领历史行。
+    private static func matchingCatalogSource(in settings: [String: Any]) -> String? {
+        guard let owner = ClaudeCatalogOwnership.source(in: settings),
+              let env = settings["env"] as? [String: Any], let url = env["ANTHROPIC_BASE_URL"] as? String,
+              let token = env["ANTHROPIC_AUTH_TOKEN"] as? String, !token.isEmpty,
+              (env["ANTHROPIC_API_KEY"] as? String ?? "").isEmpty || env["ANTHROPIC_API_KEY"] as? String == token,
+              owner == ClaudeConfigurationPlan.sourceID(url: ClaudeConfigurationSource.modelAPIBaseURL(url), key: token)
+        else { return nil }
+        return owner
+    }
+
+    private static func legacySource(in settings: [String: Any]) -> String? {
+        hasMarker(in: settings) ? nil : matchingCatalogSource(in: settings)
+    }
+
+    static func canSynchronize(in settings: [String: Any], source: String, allowsLegacyMigration: Bool) -> Bool {
+        guard Self.source(in: settings) == source, canPublish(in: settings) else { return false }
+        let mode = ClaudeModelPickerConfiguration.read(settings["modelPicker"]).mode
+        guard mode == .append || mode == .curated else { return false }
+        return records(in: settings, source: source) != nil
+            || (allowsLegacyMigration && legacySource(in: settings) != nil)
+    }
+
+    /// 自动应用与逐行同步共用一份内存合并规则，由调用者在各自的原文件事务中提交。
+    /// 旧精选替换策略认领字面模型，保留角色和特殊选择器；旧追加策略只登记实际新增的行。
+    static func reconciling(in settings: [String: Any], source: String, models: [AvailableModel],
+                            allowsLegacyMigration: Bool = false) throws -> [String: Any]? {
+        guard canSynchronize(in: settings, source: source, allowsLegacyMigration: allowsLegacyMigration),
+              var menu = settings["modelPicker"] as? [String: Any],
+              let existing = menu["options"] as? [[String: Any]] else { return nil }
+        let incoming = literalModels(from: models)
+        let live = Dictionary(uniqueKeysWithValues: incoming.map { ($0.id, $0) })
+        // 空目录或只有特殊选择器的目录不具备删行资格。
+        guard !live.isEmpty else { return nil }
+        let curated = boolean(menu["replaceBuiltInOptions"])
+        let groups = Dictionary(grouping: existing.indices) { existing[$0]["model"] as? String }
+        let published = records(in: settings, source: source)
+        let priorVendorRows = published == nil ? [:] : marker(in: settings)?[vendorRowsKey] as? [String: [String]] ?? [:]
+        var vendorRows: [String: [String]] = [:]
+        let manual = Self.manual
+        var prior = published ?? [:]
+        if published == nil, curated {
+            for (id, indices) in groups {
+                guard let id, ClaudeModelReference(id).isLiteral else { continue }
+                prior[id] = try fingerprint(group: indices.map { existing[$0] })
+            }
+        }
+        var owned = prior.filter { $0.value == manual || groups[$0.key] == nil }.mapValues { _ in manual }
+        var withdrawn: Set<String> = []
+        var next = existing
+        for (id, record) in prior {
+            guard record != manual, let indices = groups[id] else { continue }
+            // 仅匹配完整指纹的组可以整体删行；外部增删或改写同行后，仍按原规则交回用户持有。
+            guard try fingerprint(group: indices.map { existing[$0] }) == record else {
+                owned[id] = manual
+                continue
+            }
+            // 角色不依赖目录存续。后台目录同步保留其归属，由配置 Apply 校正说明。
+            guard let wire = ClaudeModelReference(id).wireModelID else {
+                owned[id] = record
+                continue
+            }
+            guard let model = live[wire] else {
+                withdrawn.insert(id)
+                continue
+            }
+            owned[id] = record
+            // 完整行凭证允许原有撤下和空说明补全。旧版也用它登记有手工说明的迁入行，
+            // 因此非空说明只在有独立生成证明时刷新。保留同一选择器组中未获授权的行。
+            guard published != nil else { continue }
+            let generated = Set(priorVendorRows[id] ?? [])
+            let vendor = ClaudeModelPresentation.publishedVendor(for: model)
+            var fingerprints: Set<String> = []
+            for index in indices {
+                let original = try fingerprint(existing[index])
+                let hasGeneratedDescription = generated.contains(original)
+                let note = existing[index]["description"] as? String
+                let isBlank = note?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? (existing[index]["description"] == nil)
+                if let vendor, hasGeneratedDescription || isBlank {
+                    next[index]["description"] = vendor
+                    fingerprints.insert(try fingerprint(next[index]))
+                } else if hasGeneratedDescription {
+                    // 目录确认型号仍在，但没有可信厂商时保留原说明与生成凭证，等下一次权威描述。
+                    fingerprints.insert(original)
+                }
+            }
+            guard !fingerprints.isEmpty else { continue }
+            vendorRows[id] = fingerprints.sorted()
+            // 行与新指纹一起提交，下一次有效目录撤下该模型时仍能校验完整组。
+            owned[id] = try fingerprint(group: indices.map { next[$0] })
+        }
+
+        // 在原数组中过滤；有效组的所有行及邻接的角色／手选项保持原顺序和字段。
+        next.removeAll { row in
+            guard let id = row["model"] as? String else { return false }
+            return withdrawn.contains(id)
+        }
+        var seen = Set(next.compactMap { $0["model"] as? String })
+        if curated {
+            // 旧精选菜单由角色和显式 1M 行共同覆盖目录，不再为同一 wire ID 重复生成普通行。
+            let env = settings["env"] as? [String: Any] ?? [:]
+            let roles = ClaudeModelPresentation.roleSelectors(in: env)
+            let covered = seen.compactMap { ClaudeModelReference($0).resolvingRoles(in: roles)?.wireModelID }
+            let optedOut = owned.compactMap { id, value in value == manual ? ClaudeModelReference(id).wireModelID : nil }
+            seen.formUnion(covered)
+            seen.formUnion(optedOut)
+        }
+        for model in incoming {
+            let id = model.id
+            guard owned[id] != manual, seen.insert(id).inserted else { continue }
+            let row = makeRow(from: model)
+            next.append(row)
+            let hash = try fingerprint(row)
+            owned[id] = hash
+            vendorRows[id] = [hash]
+        }
+        // 两次应用相同完整目录时跳过序列化和文件提交，连原始字节与备份数量也保持稳定。
+        guard published == nil || owned != prior || vendorRows != priorVendorRows || next.count != existing.count else { return nil }
+        menu["options"] = next
+        var updated = settings
+        if published == nil, let legacy = legacySource(in: settings) {
+            updated = ClaudeCatalogOwnership.recording(in: updated, source: legacy)
+            for key in ClaudeCatalogOwnership.legacyKeys { menu.removeValue(forKey: key) }
+        }
+        updated["modelPicker"] = menu
+        return recording(in: updated, source: source, rows: owned, generatedVendorRows: vendorRows)
+    }
+
+    private static let manual = "manual"
+
+    /// 旧精选菜单的标准角色由同源目录计划生成；普通追加菜单只认逐行凭证。
+    /// 仅修改原行的说明，首次修正后记录行指纹，后续外部改写交回用户保留。
+    static func updatingRoleDescriptions(in settings: [String: Any],
+                                         presentation: ClaudeModelPresentation.RoleProjection) throws -> [String: Any]? {
+        guard canPublish(in: settings), let source = source(in: settings),
+              let rawMenu = settings["modelPicker"], var menu = rawMenu as? [String: Any],
+              let rows = menu["options"] as? [[String: Any]] else { return nil }
+        let mode = ClaudeModelPickerConfiguration.read(rawMenu).mode
+        guard mode == .curated || mode == .append else { return nil }
+        let prior = records(in: settings, source: source)
+        // 凭证属于另一套连接时保持整组说明。历史同源精选标记只能授予原生角色的说明写入。
+        guard prior != nil || !hasMarker(in: settings) else { return nil }
+        let canRepairLegacyRoles = mode == .curated && matchingCatalogSource(in: settings) != nil
+        var next = rows
+        var owned = prior ?? [:]
+        var changed = false
+        let groups = Dictionary(grouping: rows.indices) { rows[$0]["model"] as? String }
+        for (id, indices) in groups {
+            guard let id else { continue }
+            let reference = ClaudeModelReference(id)
+            // CLI 另行生成 Default；旧目录计划只生成四个标准角色，不能从精选标记认领特殊选择器。
+            guard reference.role != nil else { continue }
+            if let record = owned[id] {
+                guard record != manual else { continue }
+                if try fingerprint(group: indices.map { rows[$0] }) != record {
+                    owned[id] = manual
+                    changed = true
+                    continue
+                }
+            } else {
+                // 旧角色没有逐行记录；同 ID 多行不可区分原生角色与手工追加项。
+                guard canRepairLegacyRoles, indices.count == 1 else { continue }
+            }
+            let description = presentation.description(for: id)
+            let outdated = indices.filter { rows[$0]["description"] as? String != description }
+            guard !outdated.isEmpty else { continue }
+            for index in outdated { next[index]["description"] = description }
+            owned[id] = try fingerprint(group: indices.map { next[$0] })
+            changed = true
+        }
+        guard changed else { return nil }
+        menu["options"] = next
+        var updated = settings
+        // 尚未迁移的精选菜单留给原完整目录同步认领其字面模型；避免因为修说明而提前结束迁移。
+        updated["modelPicker"] = menu
+        return prior == nil ? updated : recording(in: updated, source: source, rows: owned)
+    }
+
+    private static func boolean(_ value: Any?) -> Bool {
+        guard let value = value as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID() else { return false }
+        return value.boolValue
+    }
+
+    static func recording(in settings: [String: Any], source: String, rows: [String: String],
+                          generatedVendorRows: [String: [String]]? = nil) -> [String: Any] {
         var updated = settings
         var root = settings[ClaudeCatalogOwnership.rootKey] as? [String: Any] ?? [:]
         var marker = root[key] as? [String: Any] ?? [:]
+        if marker["source"] as? String != source { marker.removeValue(forKey: vendorRowsKey) }
         marker["version"] = 1
         marker["source"] = source
         marker["rows"] = rows
+        if let generatedVendorRows {
+            marker[vendorRowsKey] = generatedVendorRows.isEmpty ? nil : generatedVendorRows
+        }
         root[key] = marker
         updated[ClaudeCatalogOwnership.rootKey] = root
         return updated
     }
 
     static func rows(from models: [AvailableModel]) -> [[String: String]] {
+        literalModels(from: models).map(makeRow)
+    }
+
+    private static func literalModels(from models: [AvailableModel]) -> [AvailableModel] {
         var seen = Set<String>()
-        return models.sorted { $0.id == $1.id ? $0.displayName < $1.displayName : $0.id < $1.id }.compactMap { model in
+        return models.sorted { $0.id == $1.id ? $0.displayName < $1.displayName : $0.id < $1.id }.filter { model in
             let reference = ClaudeModelReference(model.id)
-            guard reference.isLiteral, !reference.uses1M, seen.insert(model.id).inserted else { return nil }
-            return ["model": model.id, "label": model.displayName]
+            return reference.isLiteral && !reference.uses1M && seen.insert(model.id).inserted
         }
+    }
+
+    private static func makeRow(from model: AvailableModel) -> [String: String] {
+        ["model": model.id, "label": model.displayName,
+         "description": ClaudeModelPresentation.publishedVendor(for: model) ?? "agents.claudeMenu.sourceUnknown".localizedStatic()]
     }
 
     static func fingerprint(_ row: [String: Any]) throws -> String {
         digest(try JSONSerialization.data(withJSONObject: row, options: [.sortedKeys]))
+    }
+
+    /// 保留已有单行凭证格式。组凭证包含每行完整指纹及重复次数，重排不撤销归属。
+    /// 没有旧精选归属的同 ID 手工追加行不会生成组凭证。
+    private static func fingerprint(group: [[String: Any]]) throws -> String {
+        if group.count == 1, let row = group.first { return try fingerprint(row) }
+        let hashes = try group.map(fingerprint).sorted()
+        return "group:" + digest(try JSONEncoder().encode(hashes))
     }
 
     private static func digest(_ data: Data) -> String {

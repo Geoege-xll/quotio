@@ -7,6 +7,11 @@ nonisolated enum ClaudeQuotaMapper {
         guard let root = (try JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             throw QuotaFetchError.invalidResponse
         }
+        return try map(root: root, updatedAt: updatedAt)
+    }
+
+    /// 直连客户端已解析过错误响应，复用同一个对象，避免再次反序列化和维护第二套窗口规则。
+    static func map(root: [String: Any], updatedAt: Date = Date()) throws -> ProviderQuotaData {
         let limits = root["limits"] as? [[String: Any]] ?? []
         let fableCandidates = limits.filter { limit in
             let scope = limit["scope"] as? [String: Any]

@@ -1263,33 +1263,6 @@ private struct InfoRow: View {
     }
 }
 
-private struct TestResultView: View {
-    let result: ConnectionTestResult
-    
-    var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: result.success ? "checkmark.circle.fill" : "xmark.circle.fill")
-                .foregroundStyle(result.success ? .green : .red)
-            
-            Text(result.message)
-                .font(.caption)
-                .foregroundStyle(result.success ? .green : .red)
-            
-            Spacer()
-            
-            if let latency = result.latencyMs {
-                Text("\(latency)ms")
-                    .font(.caption)
-                    .fontDesign(.monospaced)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .padding(10)
-        .background(result.success ? Color.green.opacity(0.1) : Color.red.opacity(0.1))
-        .clipShape(RoundedRectangle(cornerRadius: QuotioTheme.Radius.sm, style: .continuous))
-    }
-}
-
 private struct FilePathRow: View {
     let icon: String
     let label: String

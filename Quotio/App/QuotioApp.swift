@@ -177,7 +177,8 @@ struct QuotioApp: App {
     private var bootstrap: AppBootstrap { AppBootstrap.shared }
     @State private var logsViewModel = LogsViewModel()
     // 应用持有统计模型，语言切换造成的 ContentView.id 重建和窗口重开均复用数据层。
-    // 引擎惰性打开数据库，不在应用启动时主动扫描客户端历史。
+    // 旧客户端用量模型只通过环境交给存储维护入口，便于升级后清理旧账本。
+    // 统计页面只接收工具调用模型，不启动本地会话 Token 扫描。
     @State private var clientUsage = ClientUsageViewModel()
     @State private var callAnalytics = CallAnalyticsViewModel()
     @State private var storageMaintenance = AnalyticsMaintenanceCoordinator()
@@ -200,7 +201,7 @@ struct QuotioApp: App {
             if isRunningUnitTests {
                 EmptyView()
             } else {
-                ContentView(clientUsage: clientUsage, callAnalytics: callAnalytics)
+                ContentView(callAnalytics: callAnalytics)
                     .frame(minWidth: 960, minHeight: 600)
                     .id(languageManager.currentLanguage) // Force re-render on language change
                     .environment(viewModel)
@@ -647,7 +648,6 @@ struct ContentView: View {
     @Environment(QuotaViewModel.self) private var viewModel
     @Environment(\.colorScheme) private var colorScheme
     // 这里只注入应用持有的统计状态，侧栏或语言切换不能重新构造引擎。
-    let clientUsage: ClientUsageViewModel
     let callAnalytics: CallAnalyticsViewModel
     /// 导航状态由侧栏的稳定宿主持有。离开统计页或从仪表盘跳转时，CPA 筛选与上次 Tab
     /// 都不会随子页面重建而丢失；此对象只保存展示状态，不会启动任何本地采集。
@@ -693,7 +693,7 @@ struct ContentView: View {
                     // 仪表盘及其明细共用系统导航栈，返回、标题和过渡由 macOS 管理。
                     NavigationStack { DashboardScreen() }
                 case .analytics:
-                    StatisticsAnalyticsScreen(clientUsage: clientUsage, callAnalytics: callAnalytics,
+                    StatisticsAnalyticsScreen(callAnalytics: callAnalytics,
                         store: viewModel.usageMonitor, totalAccounts: viewModel.totalAccounts,
                         readyAccounts: viewModel.readyAccounts)
                 case .quota, .providers:

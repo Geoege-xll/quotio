@@ -2,7 +2,7 @@ import Foundation
 
 /// 目录状态来自所选端点的读取，不根据可展示候选数推断请求成功。
 nonisolated enum AgentModelCatalogStatus: Equatable {
-    case unconfirmed, loading, failed, empty
+    case unconfirmed, loading, failed, timedOut, empty
     case ready(Set<String>)
 
     var messageKey: String? {
@@ -10,6 +10,7 @@ nonisolated enum AgentModelCatalogStatus: Equatable {
         case .unconfirmed: "agents.models.catalogUnconfirmed"
         case .loading: "agents.models.catalogLoading"
         case .failed: "agents.models.failed"
+        case .timedOut: "agents.models.requestTimedOut"
         case .empty: "agents.models.empty"
         case .ready: nil
         }
@@ -58,13 +59,45 @@ nonisolated struct AgentModelCandidatePolicy {
     /// 别名必须以 alias 本身出现在当前目录中；只有目标型号出现不能证明别名已被该后端注册。
     /// 使用大小写敏感的完整 ID，保留合法前缀；不把本机配置中的映射当成远端可用性的证据。
     var confirmedAliases: [CPAModelAlias] {
-        aliases.filter { catalogIDs.contains($0.alias) && isSelectableCatalogID($0.alias) }
+        let ids = catalogIDs
+        var seen = Set<String>()
+        return aliases.filter { ids.contains($0.alias) && isSelectableCatalogID($0.alias) && seen.insert($0.alias).inserted }
     }
 
     var modelIDs: [String] {
         let aliasIDs = Set(confirmedAliases.map(\.alias))
         return catalogIDs.filter { !$0.isEmpty && !aliasIDs.contains($0) && isSelectableCatalogID($0) }
             .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    var hasCPARegistrationContext: Bool {
+        models.contains { $0.displaySource != nil || $0.sourceIssue != nil }
+    }
+
+    /// 账号筛选只使用已证实的注册成员。别名按目录实际返回的别名 ID 与普通模型一同归组。
+    var accountRegistrations: [AvailableModel.AccountRegistration] {
+        let selectableIDs = Set(modelIDs).union(confirmedAliases.map(\.alias))
+        return AvailableModel.AccountRegistration.ordered(models.filter { selectableIDs.contains($0.id) }
+            .flatMap { $0.displaySource?.accounts ?? [] })
+    }
+
+    func modelIDs(for accountID: String) -> Set<String> {
+        Set(models.lazy.filter { model in
+            model.displaySource?.accounts?.contains { $0.id == accountID } == true
+        }.map(\.id))
+    }
+
+    var unassignedModelIDs: Set<String> {
+        let registered = Set(models.lazy.filter { $0.displaySource?.accounts?.isEmpty == false }.map(\.id))
+        return Set(modelIDs).union(confirmedAliases.map(\.alias)).subtracting(registered)
+    }
+
+    @MainActor
+    func registrationDescription(for id: String, hidingSensitiveInfo: Bool) -> String? {
+        guard let model = models.first(where: { $0.id == id }),
+              model.displaySource != nil || model.sourceIssue != nil else { return nil }
+        return AvailableModel.registrationDescription(source: model.displaySource, issue: model.sourceIssue,
+                                                      hidingSensitiveInfo: hidingSensitiveInfo)
     }
 
     func isConfirmed(_ selector: String) -> Bool {
